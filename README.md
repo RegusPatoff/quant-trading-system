@@ -29,6 +29,17 @@ El Python del motor cloud lo gestiona QuantConnect.
 
 ## Primer backtest
 
+El [experimento local MES ORB](docs/local_mes_orb.md) usa el histórico Parquet
+para investigar señales y fills aproximados con reglas reproducibles.
+El [catálogo y dashboard de investigación](docs/research_dashboard.md) permiten
+registrar hipótesis, consultar artefactos y comparar ejecuciones.
+La hipótesis [MES Failed Value Area Breakout](docs/mes_fvab.md) usa el perfil
+aproximado de la sesión anterior y registra escenarios de costes separados.
+El experimento [MES-VAR-001](docs/mes_var_001.md) investiga rechazos del área de
+valor actual con confirmación de un minuto y ejecución causal.
+El experimento [MES-MACD-MTF-001](docs/mes_macd_mtf_001.md) compara cruces
+MACD/SMA con y sin requisito de color del histograma.
+
 La estrategia experimental [MES ORB](strategies/mes_orb/README.md) permite comparar
 ORB básico y ORB con EMA. Sus [backtests se ejecutan manualmente en Cloud](strategies/mes_orb/BACKTEST.md).
 No está validada ni autorizada para paper o real.
@@ -38,6 +49,9 @@ No ejecutes el algoritmo con Python local: `AlgorithmImports` lo proporciona LEA
 Las pruebas locales no validan las APIs ni la ejecución del motor.
 
 ## Estructura y seguridad
+
+La [guía de ingestión local de MES](docs/databento_mes.md) documenta la conversión
+de CSV.ZST de Databento a Parquet, la auditoría y la lectura por fechas.
 
 - `src/quant_trading/`: utilidades locales y validación de configuración.
 - `config/`: metadatos de ejemplo, no configuración del motor LEAN.

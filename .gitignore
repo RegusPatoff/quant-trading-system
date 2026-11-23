@@ -28,7 +28,14 @@ dist/
 .vscode/
 
 # Datos y resultados locales (pueden contener información privada)
-data/
+/data/
+*.parquet
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
 artifacts/
 backtests/
 live/
