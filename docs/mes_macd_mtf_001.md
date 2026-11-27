@@ -1,5 +1,383 @@
 # MES-MACD-MTF-001 · MACD multitemporal con ATR
 
+## BASE con una sola temporalidad
+
+`MES-MACD-MTF-001-BASE` puede ejecutar toda la operativa con velas de **1
+minuto** o **5 minutos**. Cada run calcula EMA(12), EMA(26), Signal SMA(9)
+y ATR(14) sobre la resolución elegida. Entra con un cruce confirmado en
+la apertura de la siguiente vela de esa resolución. Usa también esas
+velas para comprobar stop, objetivo, cruce contrario y salida horaria.
+
+En el run de cinco minutos, cada vela OHLCV requiere los cinco minutos
+de origen. Si falta la vela de entrada, la señal se cancela. Si falta
+una vela durante la posición, el motor liquida según su política de gaps
+en la siguiente apertura observable. El stop tiene prioridad si la
+misma vela toca stop y objetivo con secuencia desconocida. El toque se
+registra al cierre de la vela, salvo la ejecución a su apertura cuando
+el precio abre más allá del stop. Los minutos de origen se usan para
+construir las velas de cinco minutos.
+
+Los escenarios de **0, 1 y 2 ticks por lado** se registran por separado,
+con la misma comisión y sin filtro de color. El visor de cada run dibuja
+las velas utilizadas para ejecutar y marca el cruce en su instante de
+confirmación. Los periodos de desarrollo (2019–2023) y diagnóstico
+(2024–2025) se ejecutan por separado. Desde PowerShell, con
+`$env:MES_PARQUET_DIR` establecido al snapshot local:
+
+```powershell
+foreach ($period in 'development', 'diagnostic') {
+    foreach ($timeframe in 1, 5) {
+        conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_macd_mtf --period $period --base-timeframe $timeframe --ticks 0 1 2
+        if ($LASTEXITCODE -ne 0) { throw "Falló MACD BASE ($period, $timeframe min)" }
+    }
+}
+```
+
+## Ajuste 1 · Filtro de línea cero
+
+`MES-MACD-MTF-001-ZERO` aplica un filtro al cruce de entrada en la vela
+confirmada. Autoriza LONG con `MACD > 0` y SHORT con `MACD < 0`. El valor
+cero exacto rechaza ambas direcciones. El filtro consulta la línea MACD.
+El cruce contrario sigue cerrando la posición según las reglas de BASE.
+Una señal filtrada deja disponible el cupo de una operación por sesión.
+
+Se empareja cada run con el BASE archivado del mismo periodo, resolución,
+datos y costes. El catálogo guarda el ID del control. `paired_sessions.csv`
+incluye el P&L de ambos runs por sesión, incluso en días sin operaciones.
+Desde PowerShell, con `$env:MES_PARQUET_DIR` establecido al snapshot local:
+
+```powershell
+foreach ($period in 'development', 'diagnostic') {
+    foreach ($timeframe in 1, 5) {
+        conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_macd_mtf --period $period --zero-line-timeframe $timeframe --ticks 0 1 2
+        if ($LASTEXITCODE -ne 0) { throw "Falló MACD ZERO ($period, $timeframe min)" }
+    }
+}
+```
+
+## Salida por pérdida de momentum
+
+`MES-MACD-MTF-001-MOMENTUM-EXIT` conserva las entradas, la protección
+y los costes de BASE. Una posición activa esta salida al observar un
+movimiento favorable de al menos 1R desde el fill. 1R es la distancia
+inicial al stop. Se registra la apertura si el umbral ya está alcanzado
+al abrir la vela, o el cierre si solo se conoce el toque por el OHLC.
+La activación persiste durante el resto de la operación. En una vela de
+salida se cuentan los precios observables antes del cierre de la posición.
+
+Al cerrar una vela, si +1R ya es observable, se evalúan los tres valores
+cerrados y consecutivos del histograma. Para LONG, `0 < hist[t] < hist[t-1]
+< hist[t-2]`. Para SHORT, `hist[t-2] < hist[t-1] < hist[t] < 0`. Puede
+confirmarse en el mismo cierre en que se observa +1R. Se ejecuta a la
+apertura siguiente con slippage. La protección existente conserva su
+prioridad. El horario, los gaps y el cruce contrario se gestionan como en
+BASE. En 5 minutos se usan únicamente sus velas OHLCV agregadas.
+
+`paired_trades.csv` compara cada posición con la misma entrada BASE.
+Un stop evitado o un objetivo 2R perdido es una salida anticipada por
+momentum cuyo par BASE terminó por ese motivo. Beneficio devuelto es
+la diferencia en USD entre la máxima excursión favorable observable y
+el P&L bruto realizado, que ya incorpora el slippage de los fills.
+El dashboard compara este importe entre ambos brazos en las operaciones
+con salida anticipada.
+
+Para reproducir los emparejamientos con el BASE archivado y
+`$env:MES_PARQUET_DIR` establecido al snapshot local:
+
+```powershell
+foreach ($period in 'development', 'diagnostic') {
+    foreach ($timeframe in 1, 5) {
+        conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_macd_mtf --period $period --momentum-exit-timeframe $timeframe --ticks 0 1 2
+        if ($LASTEXITCODE -ne 0) { throw "Falló MACD MOMENTUM-EXIT ($period, $timeframe min)" }
+    }
+}
+```
+
+### Resultados emparejados de momentum
+
+Las flechas indican BASE → MOMENTUM-EXIT. P&L, drawdown y beneficio
+devuelto se expresan en USD. El beneficio devuelto corresponde a las
+operaciones que la variante cerró anticipadamente.
+
+| Periodo | Min | Ticks por lado | P&L neto | Profit factor | Drawdown máximo | Cierres anticipados | Stops evitados | Objetivos 2R perdidos | Beneficio devuelto |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2019–2023 | 1 | 0 | −1.995,75 → −1.688,25 | 0,851 → 0,863 | 2.101,00 → 1.780,25 | 354 | 23 | 89 | 7.833,75 → 5.746,25 |
+| 2019–2023 | 1 | 1 | −4.368,25 → −4.058,25 | 0,711 → 0,713 | 4.426,00 → 4.128,50 | 321 | 16 | 80 | 7.302,50 → 5.475,00 |
+| 2019–2023 | 1 | 2 | −6.960,75 → −6.769,50 | 0,590 → 0,575 | 7.008,50 → 6.829,75 | 293 | 13 | 78 | 6.966,25 → 5.270,00 |
+| 2019–2023 | 5 | 0 | −2.629,75 → −2.426,00 | 0,823 → 0,828 | 3.073,75 → 2.848,75 | 181 | 8 | 24 | 6.071,25 → 4.860,00 |
+| 2019–2023 | 5 | 1 | −4.438,50 → −4.381,00 | 0,723 → 0,713 | 4.542,00 → 4.495,50 | 174 | 9 | 25 | 5.843,75 → 4.787,50 |
+| 2019–2023 | 5 | 2 | −6.464,75 → −6.396,00 | 0,627 → 0,614 | 6.484,50 → 6.429,50 | 159 | 10 | 24 | 5.611,25 → 4.618,75 |
+| 2024–2025 | 1 | 0 | −488,50 → −817,25 | 0,926 → 0,867 | 834,75 → 989,75 | 154 | 7 | 40 | 3.800,00 → 3.082,50 |
+| 2024–2025 | 1 | 1 | −1.601,00 → −1.826,00 | 0,783 → 0,734 | 1.735,50 → 1.949,50 | 150 | 5 | 39 | 3.866,25 → 3.140,00 |
+| 2024–2025 | 1 | 2 | −2.652,25 → −3.026,00 | 0,673 → 0,602 | 2.770,50 → 3.129,25 | 143 | 6 | 41 | 3.737,50 → 3.160,00 |
+| 2024–2025 | 5 | 0 | +1.388,00 → +753,00 | 1,251 → 1,141 | 364,75 → 444,75 | 77 | 3 | 19 | 2.375,00 → 2.370,00 |
+| 2024–2025 | 5 | 1 | +521,75 → −89,50 | 1,086 → 0,985 | 430,75 → 567,75 | 76 | 4 | 20 | 2.355,00 → 2.301,25 |
+| 2024–2025 | 5 | 2 | −38,25 → −624,50 | 0,994 → 0,899 | 490,75 → 869,50 | 73 | 4 | 20 | 2.287,50 → 2.250,00 |
+
+La diferencia favorable de P&L de 2019–2023 se invierte en 2024–2025
+en las dos temporalidades y los tres escenarios de costes. A 2 ticks, el
+IC 95 % exploratorio en 5 minutos para 2024–2025 va de −2,18 a −0,30 USD
+por sesión. En 1 minuto incluye cero. El profit factor cae en las dos
+temporalidades y los dos periodos a 2 ticks.
+
+## Filtro de área de valor actual
+
+`MES-MACD-MTF-001-VALUE` usa las reglas de BASE con un filtro al cierre
+de la vela del cruce. Un LONG requiere `high >= VAH` y un SHORT requiere
+`low <= VAL`. Estas comparaciones incluyen el toque exacto y el cierre
+más allá del nivel. El cruce y el toque se evalúan en la misma vela.
+La simulación de entrada sigue usando la apertura inmediatamente posterior.
+
+En cada cruce evaluado, el Volume Profile acumula las velas desde las
+09:30 NY, incluida la última que termina al abrir la vela de señal. El
+run usa su propia resolución para este cálculo. El área de valor del 70 %
+reutiliza el reparto uniforme de volumen OHLCV y la expansión desde POC
+del repositorio. Una sesión con algún hueco en ese tramo o con volumen
+acumulado cero carece de un perfil válido para la señal. El archivo de
+señales distingue ese caso del rechazo por VAH/VAL. Guarda los límites,
+el extremo de la vela y el timestamp del snapshot usado. En el visor,
+los niveles se muestran durante la vela a la que se aplicaron.
+
+Cada run se empareja con BASE archivado de la misma resolución, periodo,
+datos y costes. Con `$env:MES_PARQUET_DIR` apuntando al snapshot local:
+
+```powershell
+foreach ($period in 'development', 'diagnostic') {
+    foreach ($timeframe in 1, 5) {
+        conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_macd_mtf --period $period --value-timeframe $timeframe --ticks 0 1 2
+        if ($LASTEXITCODE -ne 0) { throw "Falló MACD VALUE ($period, $timeframe min)" }
+    }
+}
+```
+
+## Auditoría de VALUE con ejecución de un minuto
+
+Los experimentos `MES-MACD-MTF-001-BASE-AUDIT-5M1M` y
+`MES-MACD-MTF-001-VALUE-AUDIT-5M1M` usan las mismas señales MACD, ATR y
+reglas de entrada de los runs archivados de cinco minutos. Los niveles
+VAH/VAL de VALUE siguen usando el perfil de cinco minutos, congelado al
+abrir la vela de señal. El fill de entrada utiliza la apertura de un
+minuto que comienza tras confirmarse la señal. Stop y objetivo se
+evalúan en los minutos desde el fill. Si se tocan ambos dentro del mismo
+minuto y el OHLC deja el orden indeterminado, se prioriza el stop.
+
+Se etiqueta **BREAKOUT** si el cruce cierra estrictamente por encima de
+VAH en LONG o por debajo de VAL en SHORT. **TEST** es un toque del nivel
+que cierra en él o del lado interior. La igualdad con el nivel se
+clasifica como TEST. Las dos etiquetas se calculan al cierre y se usan
+para describir los resultados. También se etiquetan los cruces que el
+límite de sesión deja fuera de la operativa. El P&L y las métricas por
+grupo usan solo sus operaciones ejecutadas. El drawdown por grupo es
+realizado y las excursiones se expresan en puntos y R.
+
+Las comparaciones emparejan por sesión elegible, asignando cero a los
+días sin trades. El IC exploratorio del 95 % está en USD por sesión. Se
+calcula con 5.000 remuestras de bloques circulares de cuatro semanas.
+Los CSV `execution_trades.csv`, `filter_trades.csv` y
+`slippage_trades.csv` identifican los cambios de selección, fill y motivo
+de salida. Los CSV de sesión concilian el P&L y miden cómo cambia el
+efecto del filtro al pasar de ejecución de cinco minutos a un minuto.
+
+```powershell
+foreach ($period in 'development', 'diagnostic') {
+    conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_macd_mtf --period $period --audit-value-execution --ticks 0 1 2
+    if ($LASTEXITCODE -ne 0) { throw "Falló auditoría MACD VALUE ($period)" }
+}
+```
+
+## MACD VALUE BREAKOUT
+
+`MES-MACD-MTF-001-VALUE-BREAKOUT` conserva las reglas de VALUE y exige
+que la propia vela cerrada del cruce termine fuera del área de valor.
+Para LONG, `close > VAH`. Para SHORT, `close < VAL`. Una vela que cierra
+exactamente en el nivel se descarta. El perfil queda congelado a la
+apertura de esa misma vela. Si la señal es válida, la entrada se simula
+en la siguiente apertura elegible. Una señal descartada deja disponible
+el cupo de una operación por sesión.
+
+Cada ejecución usa su control VALUE archivado con idéntica resolución de
+indicador, perfil y ejecución, e iguales periodos y costes. Las opciones
+son `1m`, `5m` y `5m1m`. La tercera mantiene indicador y perfil de cinco
+minutos y ejecuta con minutos originales. `paired_sessions.csv` incluye
+el delta de P&L por sesión y `paired_trades.csv` identifica las sesiones
+descartadas y las que tomaron otro cruce. Los periodos ya se examinaron
+en la auditoría TEST/BREAKOUT que motivó este experimento.
+
+Con `$env:MES_PARQUET_DIR` apuntando al snapshot local:
+
+```powershell
+foreach ($period in 'development', 'diagnostic') {
+    foreach ($execution in '5m1m', '5m', '1m') {
+        conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_macd_mtf --period $period --value-breakout-execution $execution --ticks 0 1 2
+        if ($LASTEXITCODE -ne 0) { throw "Falló MACD VALUE BREAKOUT ($period, $execution)" }
+    }
+}
+```
+
+## VALUE BREAKOUT con salida por momentum de una vela
+
+`MES-MACD-MTF-001-VALUE-BREAKOUT-MOMENTUM-EXIT` usa velas de cinco
+minutos para indicador, perfil, entrada y ejecución. Conserva las
+entradas de VALUE-BREAKOUT. La regla de salida está habilitada desde
+el fill. Al cerrar una vela posterior al fill, una caída estricta del
+histograma frente al cierre anterior pide salir de un LONG. Un aumento
+estricto pide salir de un SHORT. La regla admite ambos signos del
+histograma y exige dos cierres consecutivos del mismo segmento.
+
+La salida por momentum se ejecuta en la apertura siguiente con slippage.
+El cruce contrario, el cierre horario y las protecciones ya alcanzadas
+conservan la prioridad que les da el motor. El CSV de operaciones
+registra el instante del fill y el cierre que confirmó el momentum.
+Los pares corresponden al VALUE-BREAKOUT archivado íntegro de cinco
+minutos. Para reproducirlos, con `$env:MES_PARQUET_DIR` establecido:
+
+```powershell
+foreach ($period in 'development', 'diagnostic') {
+    conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_macd_mtf --period $period --value-breakout-momentum-exit --ticks 0 1 2
+    if ($LASTEXITCODE -ne 0) { throw "Falló MACD VALUE BREAKOUT MOMENTUM EXIT ($period)" }
+}
+```
+
+## VALUE BREAKOUT con stop al precio de entrada
+
+`MES-MACD-MTF-001-VALUE-BREAKOUT-BREAKEVEN-STOP` conserva las señales,
+los fills y las salidas de VALUE-BREAKOUT íntegro de cinco minutos. Si
+la posición sigue abierta cuando una vela **cierra a +1R o más** desde
+el fill, el stop pasa al precio efectivo de entrada para la siguiente
+apertura. 1R es la distancia entre el fill y el stop inicial de ATR.
+Un toque intrabar de +1R sin cierre suficiente mantiene el stop inicial.
+El objetivo de 2R y las salidas por cruce contrario y por horario
+conservan su lógica. El slippage, los gaps y las comisiones pueden
+producir pérdidas netas en las salidas por el stop actualizado.
+
+El CSV registra cuándo se activa y qué cierre lo activa. El dashboard
+muestra ambos niveles y los resultados emparejados con VALUE-BREAKOUT,
+incluidos los stops de ATR evitados y los objetivos de 2R perdidos.
+Los dos periodos son exploratorios. Para reproducir, con
+`$env:MES_PARQUET_DIR` establecido:
+
+```powershell
+foreach ($period in 'development', 'diagnostic') {
+    conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_macd_mtf --period $period --value-breakout-breakeven-stop --ticks 0 1 2
+    if ($LASTEXITCODE -ne 0) { throw "Falló el experimento de stop al precio de entrada ($period)" }
+}
+```
+
+### Stop al precio de entrada tras tocar +1R
+
+`MES-MACD-MTF-001-VALUE-BREAKOUT-BREAKEVEN-STOP-TOUCH` se compara con
+`BREAKEVEN-STOP` por cierre. En velas de cinco minutos, un LONG activa el
+ajuste si el máximo alcanza `fill + 1R`. Un SHORT lo activa si el mínimo
+alcanza `fill - 1R`. El motor evalúa la vela al cierre, después de aplicar
+las protecciones vigentes. Si la posición sigue abierta, mueve el stop al
+fill una sola vez y aplica el nuevo nivel desde la apertura siguiente.
+El CSV guarda el extremo y el cierre de la vela de activación.
+
+Para ejecutar los dos periodos exploratorios con `MES_PARQUET_DIR` definido:
+
+```powershell
+foreach ($period in 'development', 'diagnostic') {
+    conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_macd_mtf --period $period --value-breakout-breakeven-stop-touch --ticks 0 1 2
+    if ($LASTEXITCODE -ne 0) { throw "Falló el experimento de stop a entrada por toque ($period)" }
+}
+```
+
+### VALUE-BREAKOUT con varias entradas por sesión
+
+`MES-MACD-MTF-001-VALUE-BREAKOUT-MULTI-ENTRY` permite repetir entradas
+dentro del horario original con una posición abierta como máximo. Cada
+nueva entrada exige un cruce MACD y un cierre fuera del VAH o VAL causal,
+con las mismas reglas de riesgo, salida y costes de VALUE-BREAKOUT. Si
+una señal válida coincide con un cierre ejecutado en la apertura, la
+nueva entrada puede usarse en esa apertura después del cierre. Una salida
+intrabar no permite recuperar una señal cuya apertura ya pasó.
+
+El registro compara cada variante con VALUE-BREAKOUT del mismo periodo,
+resolución y slippage. Verifica que la primera operación de cada sesión es
+idéntica y separa el P&L de las entradas adicionales. Con `MES_PARQUET_DIR`
+definido, para velas de cinco minutos se usa `--value-breakout-multi-entry 5m`
+en `quant_trading.research.run_mes_macd_mtf`.
+
+### MULTI-ENTRY con horario regular ampliado
+
+`MES-MACD-MTF-001-VALUE-BREAKOUT-MULTI-ENTRY-FULL-SESSION` usa velas de
+cinco minutos. Evalúa entradas de **10:00 a 15:30 NY**, ambas inclusive,
+y liquida en la apertura de las **15:55 NY** si sigue abierta una posición.
+Cada nueva entrada usa el perfil acumulado que estaba disponible antes
+de la vela de señal. Se permite una posición a la vez.
+
+Compara contra MULTI-ENTRY archivado con el mismo periodo, datos y costes.
+El resumen del dashboard desglosa las operaciones y el P&L por hora NY.
+`paired_sessions.csv` registra el número de operaciones y el P&L diarios
+de ambos horarios. Para ejecutar la variante, con `MES_PARQUET_DIR` definido:
+
+```powershell
+foreach ($period in 'development', 'diagnostic') {
+    conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_macd_mtf --period $period --value-breakout-full-session --ticks 0 1 2
+    if ($LASTEXITCODE -ne 0) { throw "Falló el experimento de horario regular ampliado ($period)" }
+}
+```
+
+### VALUE-REVERSAL con confirmación en la vela del toque
+
+`MES-MACD-MTF-001-VALUE-REVERSAL` cambia las entradas de
+`VALUE-BREAKOUT-MULTI-ENTRY-FULL-SESSION`. Evalúa una sola vela cerrada de
+5 minutos y usa el perfil acumulado anterior a su apertura.
+
+- LONG requiere mínimo `<= VAL`, cierre `> apertura` e histograma negativo
+  que aumente. La distancia a cero dividida por el último incremento debe
+  ser `<= 1` por defecto. Las dos velas deben ser consecutivas y del mismo
+  segmento MACD. El cociente utiliza únicamente los dos histogramas cerrados.
+- SHORT requiere máximo `>= VAH`, cierre `< apertura`, histograma negativo y
+  cruce bajista en esa vela o en la inmediatamente anterior del mismo segmento.
+
+El fill se simula en la siguiente apertura de cinco minutos. Se conservan las
+salidas de FULL-SESSION, incluidas las basadas en cruces MACD reales, el stop
+de ATR, el objetivo 2R y la liquidación a las 15:55 NY. La prueba usa el valor
+1 para el umbral LONG y compara ambos periodos exploratorios con 0, 1 y 2 ticks.
+Con `MES_PARQUET_DIR` definido:
+
+```powershell
+foreach ($period in 'development', 'diagnostic') {
+    conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_macd_mtf --period $period --value-reversal --max-bars-to-zero 1 --ticks 0 1 2
+    if ($LASTEXITCODE -ne 0) { throw "Falló VALUE-REVERSAL ($period)" }
+}
+```
+
+### VALUE-REVERSAL-PRE-CROSS
+
+`MES-MACD-MTF-001-VALUE-REVERSAL-PRE-CROSS` compara unas entradas nuevas
+con el mismo `VALUE-BREAKOUT-MULTI-ENTRY-FULL-SESSION`. El LONG exige
+`low < VAL`, `close > open` e histograma negativo y estrictamente creciente.
+El SHORT exige `high > VAH`, `close < open` e histograma positivo y
+estrictamente decreciente. Se comparan velas adyacentes de 5 minutos del
+mismo segmento. El perfil se fija antes de la vela de señal.
+Se conserva la ejecución en la siguiente apertura y la gestión original.
+La señal no exige un cruce ni un umbral adicional de distancia a cero.
+
+Con `MES_PARQUET_DIR` definido, utiliza `--value-pre-cross-reversal`
+para los periodos `development` y `diagnostic` con `--ticks 0 1 2`.
+
+### Calibración PRE-CROSS del 2 de enero de 2024
+
+`MES-MACD-MTF-001-VALUE-REVERSAL-PRE-CROSS-JAN02-TUNED` selecciona parámetros
+usando exclusivamente esa sesión a 2 ticks por lado. Primero prueba 20
+combinaciones de penetración mínima del VAH/VAL en ATR y reducción mínima
+de la magnitud del histograma respecto a la vela anterior. Después, con las
+entradas escogidas, prueba 15 combinaciones de objetivo en R y activación
+opcional del stop en el fill tras un cierre favorable. El stop actualizado
+se aplica desde la siguiente apertura. El objetivo se redondea hacia fuera
+al tick siguiente cuando corresponde. Se conserva el stop ATR inicial.
+
+Cada etapa maximiza el P&L neto entre las configuraciones que operan y cuyo
+drawdown no supera el de la etapa anterior. Los empates favorecen el menor
+drawdown y después menos operaciones. El runner archiva la rejilla completa
+y compara el ajuste fijo con PRE-CROSS. También informa del P&L sin el día
+de diseño. Los históricos restantes son exploratorios. Para reproducir,
+utiliza `--value-pre-cross-tuned --ticks 2 1 0` en `development` y `diagnostic`.
+
+## Ensayo multitemporal original
+
 La estrategia principal y el control `MES-MACD-MTF-001-BASE` se registraron
 como experimentos exploratorios independientes. Los seis pares largos
 produjeron las mismas señales, operaciones y curvas de equity. A 2 ticks
@@ -158,10 +536,13 @@ distribución en R. En **Velas**, el MACD queda debajo del precio y
 del delta estimado y comparte su zoom. Se dibujan MACD, Signal SMA(9),
 histograma, nivel cero y cruces. La banda en precio marca la vela de
 señal. También se muestran los fills, el stop ATR y el objetivo 2R.
-El panel ubica el histograma y las líneas en la apertura de su vela.
-El punto de cruce se dibuja sobre Signal y su tooltip muestra el
-intervalo de la vela. El evento de señal y el fill conservan el
-timestamp de disponibilidad al cierre.
+**Velas de precio** permite alternar entre dos vistas. En **1 minuto**,
+el MACD se actualiza al cierre de cada bloque y las líneas conservan el
+último valor confirmado entre cierres. En **5 minutos (MACD)**, el visor
+usa las velas agregadas del indicador y dibuja cada valor sobre su vela
+de origen, fechada por su apertura. El punto de cruce se dibuja sobre
+Signal y su tooltip muestra el intervalo completo. La señal y los fills
+se muestran en sus timestamps registrados en ambas vistas.
 
 Desde PowerShell, con el catálogo y el Parquet locales:
 

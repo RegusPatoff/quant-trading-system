@@ -36,22 +36,53 @@ conda run --no-capture-output -n quant-trading python -s -m streamlit run script
 Abre `http://127.0.0.1:8501`. Si cambias la ubicación del catálogo, define
 `$env:QUANT_CATALOG` antes de iniciar Streamlit. Usa `Ctrl+C` para detenerlo.
 
+**Solo P&L neto positivo** está activado por defecto. En el Explorador
+aparece justo debajo de **Experimentos** y en el resto de vistas se
+encuentra en la barra lateral. El filtro muestra las ejecuciones completadas
+cuyo P&L neto es mayor que cero. Desactívalo para consultar el historial completo.
+
 - **Explorador.** Abre **Crear hipótesis** y completa nombre, estrategia, mercado,
   hipótesis y los campos opcionales. Los filtros permiten buscar por nombre,
   estrategia, mercado y estado. El selector abre el historial del experimento.
-  Los experimentos se ordenan por fecha y hora de su última ejecución en UTC.
-  Al abrir la vista se selecciona el más reciente y su fila se muestra en azul.
-  Puedes seleccionar otro experimento. Los de fecha desconocida quedan al final.
+  Los selectores **Temporalidad**, **Slippage (ticks/lado)** y **Periodo** se pueden
+  combinar. Filtran el historial visible y las ejecuciones que optan al mejor P&L.
+  Por defecto se listan los experimentos con ejecuciones visibles, ordenados
+  por fecha y hora de su última ejecución visible en UTC. Activa **Mostrar
+  fichas sin ejecuciones visibles** para consultar también sus fichas y notas.
+  Para cada experimento, la tabla muestra el mayor P&L neto de las ejecuciones
+  completadas que coinciden con los selectores, junto con su drawdown máximo,
+  slippage en ticks por lado, temporalidad y periodo del backtest. El periodo
+  muestra las fechas de inicio y fin incluidas. Cuando la señal y la ejecución usan
+  velas de distinta duración, la columna muestra ambas. En caso de empate se elige
+  el menor drawdown.
+  La fila con el mejor P&L neto entre las que se muestran
+  se resalta en verde. Al abrir la vista se selecciona el experimento más reciente.
+  Si la fila seleccionada corresponde a otro experimento, se resalta en azul.
+  Los experimentos de fecha desconocida quedan al final.
   **Notas, conclusión y diario** permite editar el resumen y agregar entradas
   que se conservan al cerrar la aplicación.
 - **Resumen.** Muestra métricas originales, parámetros, supuestos, procedencia,
   equity y drawdown. Un aviso señala una muestra pequeña.
+  Los runs de [MES-ML-CLASSIFIER-001](mes_ml_classifier_001.md) muestran
+  también las métricas de clasificación por partición, las matrices de
+  confusión, la distribución de scores y la comparación con MACD-BASE.
 - **Estadística.** Filtra por dirección o motivo de salida. Las agrupaciones,
   acumulados y rachas se calculan sobre esa selección usando el P&L guardado.
   El histograma requiere diez operaciones y la vista mensual, dos meses.
 - **Velas.** Selecciona una operación. Se consultan los minutos próximos al
   rango y a la operación. El gráfico usa Nueva York, y la unión entre la
   señal y el fill se hace en UTC con identidad del contrato y dirección.
+  Con **Sesión completa** puedes elegir una fecha con operaciones, ordenada
+  de más antigua a más reciente, y ver las velas de **09:30 a 16:00 NY**.
+  El gráfico marca las entradas y las salidas de la ejecución seleccionada.
+  VAH, VAL y POC muestran el perfil acumulado, actualizado con velas cerradas.
+  Los rombos muestran las señales descartadas que figuran en el historial.
+  Consulta el motivo al pasar el cursor o en **Señales descartadas**.
+  La tabla de operaciones incluye los fills, el motivo de salida y el P&L neto.
+  Si faltan velas, aparece un aviso.
+  En LightGBM, los controles independientes separan targets retrospectivos,
+  predicciones, entradas, salidas, stop-loss y take-profit. La selección
+  de una operación abre su ventana de velas, con sus features y scores.
   Traslada un snapshot con la opción de ruta alternativa en la vista.
   Para [MES-VAR-001](mes_var_001.md), alterna **Operaciones** y **Setups
   descartados** para ver las velas de rechazo y confirmación, niveles
@@ -62,7 +93,10 @@ Abre `http://127.0.0.1:8501`. Si cambias la ubicación del catálogo, define
   El delta por lado agresor requiere datos de operaciones individuales.
   Los experimentos [MACD MTF](mes_macd_mtf_001.md) incorporan un panel
   compartido de MACD, Signal, histograma y cruces, y muestran en precio
-  la vela de señal, el stop ATR y el objetivo 2R.
+  la vela de señal, el stop ATR y el objetivo 2R. Con **Velas de precio**
+  se puede ver el precio de un minuto con el MACD al confirmarse o ver
+  las velas agregadas que usó el indicador. El delta estimado se calcula
+  con el volumen y la dirección de cada vela mostrada.
 - **Comparador.** Selecciona dos o más runs completados. La tabla usa sus
   métricas originales. Las diferencias de periodo, contrato o capital impiden
   superponer curvas. Las diferencias de datos, costes, reglas y motor se

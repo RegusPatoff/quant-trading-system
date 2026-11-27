@@ -557,6 +557,7 @@ def test_dashboard_can_show_var_trade_and_discarded_setup(synthetic_run, monkeyp
     monkeypatch.setattr(dashboard_data, "load_mes_bars",
                         lambda start, end, **kwargs: raw.loc[raw.bar_start_utc.between(start, end, inclusive="left")])
     app = app_test.from_file(str(Path(__file__).resolve().parents[1] / "scripts/research_dashboard.py")).run()
+    app.checkbox(key="positive_runs_only").uncheck().run()
     assert not app.exception and any("Embudo" in header.value for header in app.subheader)
     app.sidebar.radio[0].set_value("Velas").run()
     assert not app.exception and len(app.get("plotly_chart")) == 1

@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import re
 import sqlite3
 
 import pytest
@@ -7,10 +8,13 @@ import pytest
 from quant_trading.research.catalog import ARTIFACTS, Catalog, file_hash
 
 
-def bundle(path, run_id="original-id", count=0, **config):
+def bundle(path, run_id="original-id", count=0, *, net_profit_usd=0, max_drawdown_usd=None, **config):
     path.mkdir()
     (path / "config.json").write_text(json.dumps({"run_id": run_id, **config}), encoding="utf-8")
-    (path / "metrics.json").write_text(json.dumps({"run_id": run_id, "trades": count, "net_profit_usd": 0}))
+    metrics = {"run_id": run_id, "trades": count, "net_profit_usd": net_profit_usd}
+    if max_drawdown_usd is not None:
+        metrics["max_drawdown_usd"] = max_drawdown_usd
+    (path / "metrics.json").write_text(json.dumps(metrics))
     (path / "equity.csv").write_text("timestamp_utc,equity_usd,drawdown_usd\n2024-10-07T00:00:00Z,100000,0\n")
     (path / "signals.csv").write_text("signal_utc,direction\n")
     (path / "trades.csv").write_text("signal_utc,entry_utc,exit_utc,net_usd,direction,reason,entry,exit\n")
@@ -110,6 +114,7 @@ def test_dashboard_handles_empty_trades_and_compares_two_runs(tmp_path, monkeypa
         )
         catalog.import_run(experiment, bundle(tmp_path / f"run-{index}", run_id=f"run-{index}", **config))
     app = app_test.from_file(str(Path(__file__).resolve().parents[1] / "scripts/research_dashboard.py")).run()
+    app.checkbox(key="positive_runs_only").uncheck().run()
     assert not app.exception
     app.sidebar.radio[0].set_value("Estadística").run()
     assert any("no contiene operaciones" in item.value for item in app.info)
@@ -134,6 +139,7 @@ def test_explorer_sorts_by_execution_and_highlights_selected_row(tmp_path, monke
     catalog.import_run(old, bundle(tmp_path / "old", run_id="old"), executed_at="2025-05-08T09:05:00+00:00")
     catalog.import_run(unknown, bundle(tmp_path / "unknown", run_id="unknown"))
     app = app_test.from_file(str(Path(__file__).resolve().parents[1] / "scripts/research_dashboard.py")).run()
+    app.checkbox(key="positive_runs_only").uncheck().run()
     selected = app.selectbox(key="explorer_experiment")
     assert not app.exception
     assert selected.value == latest
@@ -146,6 +152,157 @@ def test_explorer_sorts_by_execution_and_highlights_selected_row(tmp_path, monke
     app.run()
     assert app.selectbox(key="explorer_experiment").value == latest
     assert "row0_col0" in app.dataframe[0].proto.arrow_data.styler.styles
+
+
+def test_explorer_shows_best_run_metrics_and_highlights_leader(tmp_path, monkeypatch):
+    pytest.importorskip("pandas")
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("plotly")
+    app_test = pytest.importorskip("streamlit.testing.v1").AppTest
+    monkeypatch.setenv("QUANT_CATALOG", str(tmp_path / "research.sqlite3"))
+    catalog = Catalog()
+    older = catalog.create("Older", "MACD", "CME", "Better drawdown")
+    newer = catalog.create("Newer", "MACD", "CME", "More recent")
+    hidden = catalog.create("Hidden", "MACD", "CME", "Negative P&L")
+    early_period = ("2019-05-06", "2024-01-01")
+    late_period = ("2024-01-01 00:00:00-05:00", "2026-01-01 00:00:00-05:00")
+    runs = (
+        (older, 70, 25, 1, 5, 5, late_period),
+        (older, 300, 80, 0, 5, 1, early_period),
+        (older, 300, 85, 1, 5, 5, early_period),
+        (older, 50, 1, 2, 1, 1, late_period),
+        (newer, 300, 120, 2, 1, 1, late_period),
+        (hidden, -10, 20, None, None, None, (None, None)),
+    )
+    for day, (experiment, pnl, drawdown, ticks, signal, execution, period) in enumerate(runs, start=1):
+        run_id = f"run-{day}"
+        config = {}
+        if ticks is not None:
+            config = {"assumptions": {"slippage_ticks": ticks},
+                      "rules": {"indicator_minutes": signal, "execution_minutes": execution},
+                      "start_ny": period[0], "end_ny_exclusive": period[1]}
+        path = bundle(tmp_path / run_id, run_id=run_id, net_profit_usd=pnl, max_drawdown_usd=drawdown, **config)
+        catalog.import_run(experiment, path, executed_at=f"2025-05-0{day}T09:45:00+00:00")
+
+    app = app_test.from_file(str(Path(__file__).resolve().parents[1] / "scripts/research_dashboard.py")).run()
+    assert not app.exception
+    assert app.selectbox(key="explorer_experiment").value == newer
+    table = app.dataframe[0]
+    assert table.value["Nombre"].tolist() == ["Newer", "Older"]
+    assert table.value["Mejor P&L neto (USD)"].tolist() == [300, 300]
+    assert table.value["Drawdown de esa ejecución (USD)"].tolist() == [120, 80]
+    assert table.value["Slippage (ticks/lado)"].tolist() == [2, 0]
+    assert table.value["Temporalidad"].tolist() == ["1 min", "señal 5 min · ejecución 1 min"]
+    assert table.value["Periodo"].tolist() == ["2024-01-01 → 2025-12-31", "2019-05-06 → 2023-12-31"]
+    styles = table.proto.arrow_data.styler.styles
+    assert re.search(r"row0_col0[^{]*\{[^}]*#dbeafe", styles)
+    assert re.search(r"row1_col0[^{]*\{[^}]*#dcfce7", styles)
+
+    toggle = next(widget for widget in app.checkbox if widget.label == "Mostrar fichas sin ejecuciones visibles")
+    toggle.check().run()
+    hidden_row = app.dataframe[0].value.set_index("Nombre").loc["Hidden"]
+    assert hidden_row["Runs"] == 0
+    assert hidden_row["Mejor P&L neto (USD)"] == -10
+    assert hidden_row["Drawdown de esa ejecución (USD)"] == 20
+    assert hidden_row["Temporalidad"] == "—"
+    assert hidden_row["Periodo"] == "—"
+
+    toggle.uncheck().run()
+    app.selectbox(key="explorer_slippage").set_value(2).run()
+    table = app.dataframe[0]
+    assert table.value["Nombre"].tolist() == ["Newer", "Older"]
+    assert table.value["Mejor P&L neto (USD)"].tolist() == [300, 50]
+    assert table.value["Drawdown de esa ejecución (USD)"].tolist() == [120, 1]
+    assert re.search(r"row0_col0[^{]*\{[^}]*#dcfce7", table.proto.arrow_data.styler.styles)
+
+    app.selectbox(key="explorer_timeframe").set_value("5 min").run()
+    assert not app.exception and not app.dataframe
+    assert any("filtros seleccionados" in item.value for item in app.info)
+
+    app.selectbox(key="explorer_slippage").set_value(None).run()
+    table = app.dataframe[0]
+    assert app.selectbox(key="explorer_experiment").value == older
+    assert table.value["Nombre"].tolist() == ["Older"]
+    assert table.value["Temporalidad"].tolist() == ["5 min"]
+    assert table.value["Slippage (ticks/lado)"].tolist() == [1]
+    assert table.value["Drawdown de esa ejecución (USD)"].tolist() == [85]
+
+    app.selectbox(key="explorer_slippage").set_value(1)
+    app.selectbox(key="explorer_period").set_value("2024-01-01 → 2025-12-31").run()
+    assert not app.exception
+    table = app.dataframe[0].value
+    assert table["Nombre"].tolist() == ["Older"]
+    assert table["Periodo"].tolist() == ["2024-01-01 → 2025-12-31"]
+    assert table["Runs"].tolist() == [1]
+    assert table["Mejor P&L neto (USD)"].tolist() == [70]
+    assert table["Drawdown de esa ejecución (USD)"].tolist() == [25]
+
+
+def test_explorer_hides_experiments_without_runs_by_default(tmp_path, monkeypatch):
+    pytest.importorskip("pandas")
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("plotly")
+    app_test = pytest.importorskip("streamlit.testing.v1").AppTest
+    monkeypatch.setenv("QUANT_CATALOG", str(tmp_path / "research.sqlite3"))
+    catalog = Catalog()
+    first = catalog.create("MACD", "MACD", "CME", "Test hypothesis")
+    catalog.create("ORB", "ORB", "CME", "Another hypothesis")
+    app = app_test.from_file(str(Path(__file__).resolve().parents[1] / "scripts/research_dashboard.py")).run()
+    app.checkbox(key="positive_runs_only").uncheck().run()
+    assert not app.exception and not app.dataframe
+    assert any(info.value == "Aún no hay ejecuciones registradas." for info in app.info)
+
+    toggle = next(widget for widget in app.checkbox if widget.label == "Mostrar fichas sin ejecuciones visibles")
+    toggle.check().run()
+    assert app.dataframe[0].value["Nombre"].tolist() == ["MACD", "ORB"]
+    toggle.uncheck().run()
+    catalog.import_run(first, bundle(tmp_path / "first", run_id="first"))
+    app.run()
+    assert not app.exception
+    assert app.selectbox(key="explorer_experiment").value == first
+    assert app.dataframe[0].value["Nombre"].tolist() == ["MACD"]
+
+
+def test_dashboard_filters_nonpositive_runs_in_explorer_and_selectors(tmp_path, monkeypatch):
+    pytest.importorskip("pandas")
+    pytest.importorskip("plotly")
+    app_test = pytest.importorskip("streamlit.testing.v1").AppTest
+    monkeypatch.setenv("QUANT_CATALOG", str(tmp_path / "research.sqlite3"))
+    catalog = Catalog()
+    visible = catalog.create("Visible", "ORB", "CME", "Test hypothesis")
+    hidden = catalog.create("Hidden", "ORB", "CME", "Another hypothesis")
+    for run_id, pnl, experiment in (("winner", 11.5, visible), ("loser", -5, visible),
+                                    ("zero", 0, hidden), ("unknown", None, hidden), ("incomplete", 7, hidden)):
+        path = bundle(tmp_path / run_id, run_id=run_id, net_profit_usd=pnl)
+        if run_id == "incomplete":
+            (path / "signals.csv").unlink()
+        day = 1 if run_id == "winner" else 2
+        catalog.import_run(experiment, path, executed_at=f"2025-05-0{day}T09:45:00+00:00")
+    catalog.record_failure(hidden, {}, "No metrics")
+
+    app = app_test.from_file(str(Path(__file__).resolve().parents[1] / "scripts/research_dashboard.py")).run()
+    assert not app.exception and app.main.checkbox(key="positive_runs_only").value
+    assert not app.sidebar.checkbox
+    assert app.dataframe[0].value["Nombre"].tolist() == ["Visible"]
+    assert app.dataframe[0].value["Runs"].tolist() == [1]
+    assert app.dataframe[0].value["Última ejecución UTC"].tolist() == ["2025-05-01T09:45:00+00:00"]
+    assert app.dataframe[1].value["Run"].tolist() == ["winner"]
+    app.sidebar.radio[0].set_value("Comparador").run()
+    assert len(app.multiselect[0].options) == 1 and "winner" in app.multiselect[0].options[0]
+    app.sidebar.radio[0].set_value("Resumen").run()
+    assert app.selectbox[0].value == "winner" and len(app.selectbox[0].options) == 1
+    app.sidebar.checkbox(key="positive_runs_only").uncheck().run()
+    app.selectbox[0].set_value("loser").run()
+    assert app.selectbox[0].value == "loser"
+    app.sidebar.radio[0].set_value("Explorador").run()
+    assert not app.main.checkbox(key="positive_runs_only").value
+    app.main.checkbox(key="positive_runs_only").check().run()
+    app.sidebar.radio[0].set_value("Resumen").run()
+    assert not app.exception
+    assert all(message.value.startswith("Muestra de ") for message in app.warning)
+    assert app.sidebar.checkbox(key="positive_runs_only").value
+    assert app.selectbox[0].value == "winner"
+    assert len(catalog.runs()) == 6
 
 
 def test_wrapper_registers_success_and_failure(tmp_path, monkeypatch):

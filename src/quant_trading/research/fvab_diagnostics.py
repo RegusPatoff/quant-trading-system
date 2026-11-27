@@ -65,7 +65,8 @@ def verified_sessions(run):
     return json.loads((folder / "quality_report.json").read_bytes())
 
 
-def compare(control, trades, sessions, equity, arm):
+def compare(control, trades, sessions, equity, arm, *, allow_multiple_trades=False,
+            allow_multiple_control_trades=False):
     coverage = verified_sessions(control)
     if coverage["sessions"] != sessions:
         raise ValueError("Paired session coverage differs")
@@ -74,10 +75,15 @@ def compare(control, trades, sessions, equity, arm):
     summary = {"control_id": control["id"], "arm": arm, "eligible_sessions": len(daily)}
     for name, frame in (("baseline", original), ("variant", trades)):
         dates = pd.to_datetime(frame.entry_utc, utc=True).dt.tz_convert(NY).dt.strftime("%Y-%m-%d")
-        if dates.duplicated().any() or not dates.isin(daily.date).all():
+        multi = allow_multiple_control_trades if name == "baseline" else allow_multiple_trades
+        if (dates.duplicated().any() and not multi
+                or not dates.isin(daily.date).all()):
             raise ValueError("Unexpected trade dates")
-        daily[name] = daily.date.map(pd.Series(frame.net_usd.to_numpy(), index=dates)).fillna(0)
+        session_pnl = frame.net_usd.groupby(dates).sum()
+        daily[name] = daily.date.map(session_pnl).fillna(0)
         daily[f"{name}_traded"] = daily.date.isin(dates)
+        if allow_multiple_control_trades:
+            daily[f"{name}_trades"] = daily.date.map(dates.value_counts()).fillna(0).astype(int)
     daily["delta_pnl_usd"] = daily.variant - daily.baseline
     summary.update(
         mean_delta_usd_per_session=float(daily.delta_pnl_usd.mean()),

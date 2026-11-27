@@ -18,6 +18,7 @@ mes-data = [
 ]
 dashboard = ["streamlit==1.67.0", "plotly==7.1.0"]
 fvab = ["exchange-calendars==4.13.3"]
+ml = ["lightgbm==4.6.0", "scipy==1.17.1", "scikit-learn==1.8.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

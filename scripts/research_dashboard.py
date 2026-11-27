@@ -1,5 +1,7 @@
 """Local Streamlit entry point for the experiment catalog."""
 
+from collections import Counter, defaultdict
+from datetime import datetime, time, timedelta
 import sqlite3
 import json
 import os
@@ -12,15 +14,24 @@ import streamlit as st
 
 from quant_trading.research.catalog import Catalog, DECISIONS
 from quant_trading.research.dashboard_data import (
-    NY, candle_window, comparison_differences, integrity_messages, read_macd_indicator, read_run_events,
-    read_table, trade_statistics,
+    NY, candle_session, candle_window, comparison_differences, integrity_messages, missing_candles,
+    read_macd_indicator, read_run_events, read_table, regular_session_bounds, trade_statistics,
+    validate_candle_identity,
 )
 from quant_trading.research.fvab_audit import DEFAULT_ROOT, aggregate
 from quant_trading.research.fvab_diagnostics import EXPERIMENTS, ROOT as DIAGNOSTICS_ROOT
-from quant_trading.research.mes_macd_mtf import BASE as MACD_BASE, STRATEGY as MACD
+from quant_trading.research.mes_macd_mtf import BASE as MACD_BASE, STRATEGY as MACD, ZERO as MACD_ZERO
+from quant_trading.research.mes_macd_mtf import MOMENTUM as MACD_MOMENTUM, VALUE as MACD_VALUE
+from quant_trading.research.mes_macd_mtf import BASE_AUDIT as MACD_BASE_AUDIT, VALUE_AUDIT as MACD_VALUE_AUDIT
+from quant_trading.research.mes_macd_mtf import VALUE_BREAKOUT as MACD_VALUE_BREAKOUT
+from quant_trading.research.mes_macd_mtf import VALUE_BREAKOUT_MULTI_ENTRY as MACD_BREAKOUT_MULTI_ENTRY
+from quant_trading.research.mes_macd_mtf import VALUE_BREAKOUT_MOMENTUM as MACD_BREAKOUT_MOMENTUM
+from quant_trading.research.mes_macd_mtf import VALUE_BREAKOUT_ENTRY_STOP as MACD_BREAKOUT_ENTRY_STOP
+from quant_trading.research.mes_macd_mtf import VALUE_BREAKOUT_TOUCH_STOP as MACD_BREAKOUT_TOUCH_STOP
 from quant_trading.research.mes_var import STRATEGY as VAR
 from quant_trading.research.mes_var_experiments import VARIANTS as VAR_ABLATIONS
 from quant_trading.research.mes_var_level_stop import STRATEGY as VAR_LEVEL_STOP
+from quant_trading.research.volume_profile import expand_value_area, uniform_histogram
 
 METRICS = {
     "net_profit_usd": "P&L neto", "gross_profit_usd": "P&L bruto", "trades": "Operaciones",
@@ -30,16 +41,34 @@ METRICS = {
     "modeled_slippage_usd": "Slippage modelado", "ending_equity_usd": "Capital final",
 }
 BLUE, GREEN, RED = "#3564da", "#07816f", "#c64857"
+ML_CLASSIFIER = "MES-ML-CLASSIFIER-001"
+ML_COMBINED = f"{ML_CLASSIFIER}-COMBINED"
+ML_COMBINED_FEATURE = f"{ML_COMBINED}-FEATURE"
+ML_NET_PNL = f"{ML_CLASSIFIER}-NET-PNL"
+ML_NET_PNL_FULL_SESSION = f"{ML_NET_PNL}-FULL-SESSION"
+ML_NET_PNL_TRAILING_STOP = f"{ML_NET_PNL_FULL_SESSION}-TRAILING-STOP"
+ML_MULTICLASS_2R = "MES-ML-CLASSIFIER-001-MULTICLASS-2R"
+ML_MULTICLASS_2R_MULTI_ENTRY = f"{ML_MULTICLASS_2R}-MULTI-ENTRY"
+ML_EXPERIMENTS = {ML_CLASSIFIER, ML_COMBINED, ML_COMBINED_FEATURE, ML_NET_PNL, ML_NET_PNL_FULL_SESSION,
+                  ML_NET_PNL_TRAILING_STOP, ML_MULTICLASS_2R, ML_MULTICLASS_2R_MULTI_ENTRY}
 VAR_EXPERIMENTS = {VAR, VAR_LEVEL_STOP, *(spec.name for spec in VAR_ABLATIONS.values())}
+MACD_VALUE_EXPERIMENTS = {
+    MACD_VALUE, MACD_VALUE_AUDIT, MACD_VALUE_BREAKOUT, MACD_BREAKOUT_MOMENTUM,
+    MACD_BREAKOUT_ENTRY_STOP, MACD_BREAKOUT_TOUCH_STOP, MACD_BREAKOUT_MULTI_ENTRY,
+}
+MACD_EXPERIMENTS = {MACD, MACD_BASE, MACD_ZERO, MACD_MOMENTUM, MACD_BASE_AUDIT, *MACD_VALUE_EXPERIMENTS}
 
 
-def chart(figure, height=340, ylabel=None):
+def chart(figure, height=340, ylabel=None, *, selection_key=None):
     figure.update_layout(
         height=height, template="plotly_white", margin=dict(l=14, r=16, t=24, b=14),
         colorway=[BLUE, GREEN, RED, "#8f63c8"], yaxis_title=ylabel,
         legend=dict(orientation="h"), hoverlabel=dict(namelength=-1),
     )
-    st.plotly_chart(figure, width="stretch")
+    if selection_key:
+        figure.update_layout(clickmode="event+select")
+        return st.plotly_chart(figure, width="stretch", key=selection_key, on_select="rerun", selection_mode="points")
+    return st.plotly_chart(figure, width="stretch")
 
 
 def ny_axis(timestamps):
@@ -56,15 +85,86 @@ def render_value(key, value):
     return f"{value:,.2f}" + (" USD" if key.endswith("_usd") else "")
 
 
+def has_value_entry_filter(config):
+    return any(key in config.get("rules", {}) for key in (
+        "value_breakout_filter", "value_reversal_filter", "value_pre_cross_reversal_filter",
+    ))
+
+
+def run_timeframe(config):
+    rules = config.get("rules", {})
+    signal = rules.get("indicator_minutes", rules.get("signal_minutes"))
+    execution = rules.get("execution_minutes")
+    if signal and execution and signal != execution:
+        return f"señal {signal} min · ejecución {execution} min"
+    if execution:
+        return f"{execution} min"
+    if signal:
+        return f"señal {signal} min"
+    return None
+
+
+def run_slippage_ticks(config):
+    return config.get("assumptions", {}).get("slippage_ticks")
+
+
+def run_period(config):
+    try:
+        start = datetime.fromisoformat(config.get("start_ny"))
+        end = datetime.fromisoformat(config.get("end_ny_exclusive"))
+    except (TypeError, ValueError):
+        return None
+    last_day = end.date()
+    if end.time() == time.min:
+        last_day -= timedelta(days=1)
+    return f"{start.date()} → {last_day}"
+
+
 def run_label(run):
     config = run["config"]
-    start, end = config.get("start_ny"), config.get("end_ny_exclusive")
-    period = f"{start[:10]} → {end[:10]}" if start and end else "Periodo desconocido"
+    period = run_period(config) or "Periodo desconocido"
+    rules = config.get("rules", {})
+    if rules.get("execution_mode") in {"single_timeframe", "execution_audit"}:
+        ticks = run_slippage_ticks(config)
+        cadence = run_timeframe(config)
+        period = f"{cadence} · {ticks} {'tick' if ticks == 1 else 'ticks'}/lado · {period}"
     return f"{run['name']} · {period} · {run['id'][:10]}"
 
 
-def explorer(catalog, experiments):
-    st.header("Experimentos")
+def positive_net_run(run):
+    net = run["metrics"].get("net_profit_usd")
+    return run["status"] == "completed" and type(net) in (int, float) and net > 0
+
+
+def run_performance(run):
+    metrics = run["metrics"]
+    drawdown = metrics.get("max_drawdown_usd")
+    return metrics["net_profit_usd"], -drawdown if type(drawdown) in (int, float) else -float("inf")
+
+
+def filter_explorer_runs(runs):
+    timeframes = sorted({value for run in runs if (value := run_timeframe(run["config"])) is not None})
+    slippages = sorted({value for run in runs if (value := run_slippage_ticks(run["config"])) is not None})
+    periods = sorted({value for run in runs if (value := run_period(run["config"])) is not None}, reverse=True)
+    timeframe_col, slip_col, period_col = st.columns(3)
+    timeframe = timeframe_col.selectbox(
+        "Temporalidad", [None, *timeframes], format_func=lambda value: value or "Todas",
+        key="explorer_timeframe",
+    )
+    slippage = slip_col.selectbox(
+        "Slippage (ticks/lado)", [None, *slippages],
+        format_func=lambda value: "Todos" if value is None else str(value), key="explorer_slippage",
+    )
+    period = period_col.selectbox(
+        "Periodo", [None, *periods], format_func=lambda value: value or "Todos", key="explorer_period",
+    )
+    return [run for run in runs
+            if (timeframe is None or run_timeframe(run["config"]) == timeframe)
+            and (slippage is None or run_slippage_ticks(run["config"]) == slippage)
+            and (period is None or run_period(run["config"]) == period)]
+
+
+def explorer(catalog, experiments, matching_runs, visible_runs, empty_message):
     with st.expander("Crear hipótesis", expanded=not experiments):
         with st.form("new_experiment"):
             name = st.text_input("Nombre")
@@ -88,6 +188,30 @@ def explorer(catalog, experiments):
                 except (ValueError, sqlite3.IntegrityError) as error:
                     st.error(str(error))
     if not experiments:
+        return None
+    runs_by_experiment = defaultdict(list)
+    for run in visible_runs:
+        runs_by_experiment[run["experiment_id"]].append(run)
+    completed_by_experiment = defaultdict(list)
+    for run in matching_runs:
+        if run["status"] == "completed" and type(run["metrics"].get("net_profit_usd")) in (int, float):
+            completed_by_experiment[run["experiment_id"]].append(run)
+    visible_experiments = []
+    for experiment in experiments:
+        runs = runs_by_experiment[experiment["id"]]
+        best_run = max(completed_by_experiment[experiment["id"]], key=run_performance, default=None)
+        visible_experiments.append(experiment | {
+            "run_count": len(runs),
+            "latest_execution": max((run["executed_at"] for run in runs if run["executed_at"]), default=None),
+            "latest_registration": max((run["registered_at"] for run in runs), default=None),
+            "best_run": best_run,
+        })
+    experiments = visible_experiments
+    if any(experiment["run_count"] == 0 for experiment in experiments):
+        if not st.checkbox("Mostrar fichas sin ejecuciones visibles"):
+            experiments = [experiment for experiment in experiments if experiment["run_count"] > 0]
+    if not experiments:
+        st.info(empty_message)
         return None
     name_col, *filters = st.columns([2, 1, 1, 1])
     search = name_col.text_input("Buscar por nombre").strip().casefold()
@@ -113,16 +237,41 @@ def explorer(catalog, experiments):
     selected = st.selectbox("Abrir experimento", list(by_id), key=selected_key,
                             format_func=lambda key: by_id[key]["name"])
     experiment = by_id[selected]
-    table = pd.DataFrame([{
-        "Nombre": e["name"], "Estrategia": e["strategy"], "Mercado": e["market"],
-        "Hipótesis": e["hypothesis"], "Estado": e["state"], "Runs": e["run_count"],
-        "Última ejecución UTC": e["latest_execution"], "Etiquetas": ", ".join(e["tags"]),
-    } for e in filtered])
-    active_name = experiment["name"]
-    styled = table.style.apply(
-        lambda row: ["background-color: #dbeafe; color: #17365d; font-weight: 600"
-                     if row["Nombre"] == active_name else ""] * len(row), axis=1,
-    )
+    leader = max((e for e in filtered if e["best_run"] is not None),
+                 key=lambda e: run_performance(e["best_run"]), default=None)
+    leader_name = leader["name"] if leader is not None else None
+    pnl_column = "Mejor P&L neto (USD)"
+    drawdown_column = "Drawdown de esa ejecución (USD)"
+    ticks_column = "Slippage (ticks/lado)"
+    rows = []
+    for e in filtered:
+        best_run = e["best_run"] or {}
+        metrics = best_run.get("metrics", {})
+        config = best_run.get("config", {})
+        rows.append({
+            "Nombre": e["name"],
+            pnl_column: metrics.get("net_profit_usd"),
+            drawdown_column: metrics.get("max_drawdown_usd"),
+            ticks_column: run_slippage_ticks(config),
+            "Temporalidad": run_timeframe(config) or "—",
+            "Periodo": run_period(config) or "—",
+            "Estrategia": e["strategy"], "Mercado": e["market"],
+            "Hipótesis": e["hypothesis"], "Estado": e["state"], "Runs": e["run_count"],
+            "Última ejecución UTC": e["latest_execution"], "Etiquetas": ", ".join(e["tags"]),
+        })
+    table = pd.DataFrame(rows)
+
+    def row_style(row):
+        color = ""
+        if row["Nombre"] == leader_name:
+            color = "background-color: #dcfce7; color: #14532d; font-weight: 600"
+        elif row["Nombre"] == experiment["name"]:
+            color = "background-color: #dbeafe; color: #17365d; font-weight: 600"
+        return [color] * len(row)
+
+    styled = table.style.format(
+        {pnl_column: "{:.2f}", drawdown_column: "{:.2f}", ticks_column: "{:.0f}"}, na_rep="—",
+    ).apply(row_style, axis=1)
     st.dataframe(styled, width="stretch", hide_index=True)
     st.subheader(experiment["name"])
     st.write(experiment["hypothesis"])
@@ -153,9 +302,9 @@ def explorer(catalog, experiments):
         for entry in catalog.journal(experiment["id"]):
             st.caption(entry["created_at"])
             st.write(entry["body"])
-    runs = catalog.runs(experiment["id"])
+    runs = runs_by_experiment[experiment["id"]]
     if not runs:
-        st.info("Este experimento aún no tiene ejecuciones.")
+        st.info("Este experimento no tiene ejecuciones visibles.")
         return None
     runs.sort(key=lambda run: (bool(run["executed_at"]), run["executed_at"] or run["registered_at"]), reverse=True)
     st.dataframe(pd.DataFrame([{
@@ -171,7 +320,7 @@ def select_run(mapping, label):
     options = list(mapping)
     previous = st.session_state.get("current_run")
     identifier = st.selectbox(
-        label, options, index=options.index(previous) if previous in mapping else 0,
+        label, options, index=options.index(previous) if previous in mapping else 0, key=f"run_selector_{label}",
         format_func=lambda key: run_label(mapping[key]),
     )
     st.session_state["current_run"] = identifier
@@ -228,12 +377,145 @@ def summary(run):
         structural_signals(run)
     if config.get("experiment") in VAR_EXPERIMENTS and run["status"] == "completed":
         var_summary(run)
-    if config.get("experiment") in {MACD, MACD_BASE} and run["status"] == "completed":
+    if (config.get("experiment") in MACD_EXPERIMENTS or has_value_entry_filter(config)) and run["status"] == "completed":
         macd_summary(run)
+    if config.get("experiment") in ML_EXPERIMENTS and run["status"] == "completed":
+        ml_summary(run)
+
+
+def ml_summary(run):
+    metrics = run["metrics"]
+    st.subheader("Clasificación LightGBM")
+    reports = metrics["classification"]
+    names = {"training": "Entrenamiento · 2019–2022", "validation": "Validación temporal · 2023",
+             "diagnostic": "Diagnóstico exploratorio · 2024–2025"}
+    selection = st.selectbox("Partición de clasificación", list(reports), format_func=names.get, key="ml_partition")
+    report = reports[selection]
+    st.caption(f"Velas evaluadas · {report['rows_scored']:,} · Con etiqueta evaluable · {report['rows_labelable']:,}")
+    if "multiclass" in report:
+        classes = ("SHORT", "FLAT", "LONG")
+        results = report["multiclass"]
+        st.metric("Umbral de confianza", f"{metrics['confidence_selection']['threshold']:.0%}")
+        st.caption(f"{results['below_threshold']:,} predicciones direccionales por debajo del umbral en la partición")
+        st.dataframe(pd.DataFrame(results["confusion_matrix"], index=[f"Real {c}" for c in classes],
+                                  columns=[f"Decisión {c}" for c in classes]), width="stretch")
+        st.dataframe(pd.DataFrame.from_dict(
+            {name: results["classification_report"][name] for name in classes}, orient="index"
+        ), width="stretch")
+    else:
+        for col, direction in zip(st.columns(2), ("long", "short"), strict=True):
+            with col:
+                st.markdown(f"**{direction.upper()}**")
+                side = report[direction]
+                scores = []
+                for key, name in (("report", "LightGBM"), ("always_zero", "Siempre 0")):
+                    for label in ("0", "1"):
+                        row = side[key][label]
+                        scores.append({"Modelo": name, "Clase": label, "Precisión": row["precision"],
+                                       "Recall": row["recall"], "F1": row["f1-score"], "Soporte": int(row["support"])})
+                st.dataframe(pd.DataFrame(scores), hide_index=True, width="stretch")
+                st.markdown("**Matriz de confusión**")
+                st.dataframe(pd.DataFrame(side["confusion_matrix"], index=["Real 0", "Real 1"],
+                                          columns=["Predicho 0", "Predicho 1"]), width="stretch")
+                positive_rate = side["positive_rate_binary"]
+                rate = f"{positive_rate:.1%}" if positive_rate is not None else "—"
+                st.caption(f"Positivos predichos en todas las velas · {side['predicted_positive_all']:,} · "
+                           f"Tasa real en el subconjunto binario · {rate}")
+                distribution = side["score_distribution"]
+                edges = distribution["edges"]
+                bins = [f"{left:.1f}–{right:.1f}" for left, right in zip(edges[:-1], edges[1:], strict=True)]
+                chart(go.Figure(go.Bar(x=bins, y=distribution["counts"], name=direction.upper()))
+                      .update_xaxes(title="Score ponderado"), 230, "Velas")
+    st.markdown("**Decisiones en la secuencia completa**")
+    st.dataframe(pd.DataFrame.from_dict(report["joint"]["label_vs_decision"], orient="index")
+                 .rename(index={"-1": "Target SHORT", "0": "Target neutral", "1": "Target LONG",
+                                "BOTH": "Ambos targets positivos"}), width="stretch")
+    st.write(report["joint"]["decisions"])
+    with st.expander("Etiquetado, conflictos y falsos positivos"):
+        st.json({"counts": report["all_rows_target_counts"], "unlabelable_rows": report["unlabelable_rows"],
+                 "events": report["label_events"], "boundaries": report["boundary_sensitivity"],
+                 "opposite_targets": {side: report[side]["positive_with_opposite_target"] for side in ("long", "short")},
+                 "without_matching_target": {side: report[side]["positive_without_matching_target"] for side in ("long", "short")}})
+    with st.expander("Evolución mensual de las predicciones de esta ejecución"):
+        predictions = read_macd_indicator(run).dropna(subset=["decision"]).copy()
+        predictions["Mes NY"] = predictions.available_utc.dt.tz_convert(NY).dt.strftime("%Y-%m")
+        monthly_predictions = pd.crosstab(predictions["Mes NY"], predictions.decision)
+        chart(go.Figure([
+            go.Bar(x=monthly_predictions.index, y=monthly_predictions[name], name=name)
+            for name in ("LONG", "SHORT", "FLAT", "LOW_CONFIDENCE", "CONFLICT", "NEUTRAL") if name in monthly_predictions
+        ]).update_layout(barmode="stack"), 290, "Predicciones")
+    experiment = run["config"]["experiment"]
+    combined = experiment in {ML_COMBINED, ML_COMBINED_FEATURE}
+    control, variant = {
+        ML_COMBINED: ("LightGBM original", "LightGBM con filtro combinado"),
+        ML_COMBINED_FEATURE: ("COMBINED con 3 variables", "COMBINED con 4 variables"),
+        ML_NET_PNL: ("LightGBM original con etiquetas de extremos", "LightGBM con etiquetas de P&L neto"),
+        ML_NET_PNL_FULL_SESSION: ("NET-PNL de mañana", "NET-PNL de sesión ampliada"),
+        ML_NET_PNL_TRAILING_STOP: ("NET-PNL de sesión ampliada", "NET-PNL con trailing stop"),
+        ML_MULTICLASS_2R: ("Dos clasificadores con trailing stop", "Clasificador único con objetivo 2R"),
+        ML_MULTICLASS_2R_MULTI_ENTRY: ("MULTICLASS-2R con una entrada por sesión", "MULTICLASS-2R con reentradas"),
+    }.get(experiment, ("MACD-BASE", "LightGBM"))
+    st.subheader(f"Resultados de trading frente a {control}")
+    keys = ("net_profit_usd", "profit_factor", "max_drawdown_usd", "trades", "win_rate", "expectancy_usd")
+    st.dataframe(pd.DataFrame([{"Estrategia": label, **{METRICS[k]: arm[k] for k in keys}}
+                               for label, arm in ((control, metrics["control_metrics"]), (variant, metrics))]),
+                 hide_index=True, width="stretch")
+    st.caption(f"Control emparejado · {metrics['paired_comparison']['control_id'][:10]} · "
+               f"{metrics['directional_signals']:,} señales direccionales y {metrics['accepted_entries']:,} entradas")
+    if combined:
+        st.metric("Señales rechazadas por el indicador combinado", metrics["entry_decisions"].get("combined_indicator_filter", 0))
+    if "trailing_stop" in metrics:
+        st.metric("Operaciones con más de un ajuste", metrics["trailing_stop"]["trades_with_multiple_adjustments"])
+    if experiment == ML_MULTICLASS_2R_MULTI_ENTRY:
+        (additional, maximum) = st.columns(2)
+        additional.metric("Entradas adicionales", metrics["additional_entries"]["additional_trades"])
+        maximum.metric("Máximo de entradas por sesión", metrics["additional_entries"]["max_trades_per_session"])
+    with st.expander("Rechazos, concentración y resultados por periodo"):
+        st.json({"decisions": metrics["entry_decisions"], "top_winners_usd": metrics["top_winners_usd"],
+                 "pnl_distribution_usd": metrics["pnl_distribution_usd"],
+                 "duration_minutes": metrics["duration_distribution_minutes"],
+                 "uncertainty": metrics["paired_comparison"]["uncertainty"],
+                 "direction": metrics["breakdowns"].get("direction", {}),
+                 "year": metrics["breakdowns"].get("year", {})})
+        if metrics["monthly"]:
+            st.dataframe(pd.DataFrame.from_dict(metrics["monthly"], orient="index"), width="stretch")
+        trades = read_trades(run)
+        if not trades.empty:
+            gains = trades.loc[trades.net_usd.gt(0), "net_usd"]
+            losses = trades.loc[trades.net_usd.lt(0), "net_usd"]
+            distribution = go.Figure([go.Histogram(x=gains, name="Ganancias", marker_color=GREEN),
+                                      go.Histogram(x=losses, name="Pérdidas", marker_color=RED)])
+            chart(distribution.update_xaxes(title="P&L por operación (USD)"), 290, "Operaciones")
+
+
+def paired_rule_comparison_view(comparison, *, title, variant):
+    st.subheader(title)
+    summary_rows = []
+    for key, label in (("baseline", "Original"), ("variant", variant)):
+        arm = comparison[key]
+        summary_rows.append({
+            "Variante": label, "P&L neto (USD)": arm["net_profit_usd"], "Profit factor": arm["profit_factor"],
+            "Drawdown (USD)": arm["max_drawdown_usd"], "Operaciones": arm["trades"],
+            "Operaciones por sesión elegible": arm["trades_per_eligible_session"],
+            "Sesiones con operaciones": arm["traded_sessions"],
+            "Operaciones por sesión operada": arm["trades_per_traded_session"],
+            "Máximo por sesión": arm["max_trades_per_session"],
+        })
+    st.dataframe(pd.DataFrame(summary_rows), width="stretch", hide_index=True)
+    hourly = []
+    for hour, arms in sorted(comparison["by_entry_hour_ny"].items()):
+        original = arms.get("baseline", {"trades": 0, "net_usd": 0.})
+        current = arms.get("variant", {"trades": 0, "net_usd": 0.})
+        hourly.append({"Hora de entrada NY": hour, "Operaciones original": original["trades"],
+                       "P&L original (USD)": original["net_usd"], f"Operaciones · {variant}": current["trades"],
+                       f"P&L · {variant} (USD)": current["net_usd"], "Diferencia (USD)": current["net_usd"] - original["net_usd"]})
+    if hourly:
+        st.dataframe(pd.DataFrame(hourly), width="stretch", hide_index=True)
 
 
 def macd_summary(run):
     metrics = run["metrics"]
+    experiment = run["config"]["experiment"]
     st.subheader("Señales y gestión MACD")
     for col, label, value in zip(
         st.columns(4), ("Sesiones elegibles", "Cruces detectados", "Señales rechazadas", "USD por sesión elegible"),
@@ -241,12 +523,91 @@ def macd_summary(run):
          render_value("net_usd", metrics["net_usd_per_eligible_session"])), strict=True,
     ):
         col.metric(label, value)
+    schedule = metrics.get("schedule_comparison")
+    entry_policy = metrics.get("entry_policy_comparison")
+    tuning = run["config"].get("design_optimization")
     if comparison := metrics.get("paired_comparison"):
         interval = comparison["uncertainty"]["interval_95_usd"]
-        label = f"Delta frente a BASE {comparison['control_id'][:8]} · {comparison['mean_delta_usd_per_session']:+.2f} USD por sesión"
+        control = {MACD_VALUE_BREAKOUT: "VALUE", MACD_BREAKOUT_MOMENTUM: "VALUE-BREAKOUT",
+                   MACD_BREAKOUT_ENTRY_STOP: "VALUE-BREAKOUT",
+                   MACD_BREAKOUT_TOUCH_STOP: "BREAKEVEN-STOP por cierre",
+                   MACD_BREAKOUT_MULTI_ENTRY: "VALUE-BREAKOUT"}.get(experiment, "BASE")
+        if schedule:
+            control = "MULTI-ENTRY original"
+        if entry_policy:
+            control = "MULTI-ENTRY-FULL-SESSION"
+        if tuning:
+            control = "PRE-CROSS"
+        label = f"Delta frente a {control} {comparison['control_id'][:8]} · {comparison['mean_delta_usd_per_session']:+.2f} USD por sesión"
         if interval is not None:
             label += f" · IC 95 % [{interval[0]:+.2f}, {interval[1]:+.2f}]"
         st.caption(label)
+    if schedule:
+        paired_rule_comparison_view(schedule, title="Comparación de horarios", variant="Ampliado")
+    if entry_policy:
+        if tuning:
+            paired_rule_comparison_view(entry_policy, title="Comparación del ajuste", variant="Calibrado")
+        else:
+            paired_rule_comparison_view(entry_policy, title="Comparación de reglas de entrada", variant="Reversión")
+    if tuning:
+        st.subheader(f"Sesión de diseño · {tuning['design_date_ny']}")
+        st.dataframe(pd.DataFrame([
+            {"Etapa": label, "Operaciones": tuning[key]["trades"], "Ganadoras": tuning[key]["winners"],
+             "P&L neto (USD)": tuning[key]["net_usd"], "Drawdown (USD)": tuning[key]["drawdown_usd"]}
+            for key, label in (("baseline", "PRE-CROSS"), ("entry_only", "Entradas"), ("selected", "Entradas y salidas"))
+        ]), hide_index=True, width="stretch")
+        remaining = metrics["excluding_design_day"]
+        st.caption(f"Sin la sesión de diseño · PRE-CROSS {remaining['control_net_usd']:+,.2f} USD · "
+                   f"Calibrado {remaining['variant_net_usd']:+,.2f} USD")
+    if additional := metrics.get("additional_entries"):
+        entries, pnl, sessions, maximum = st.columns(4)
+        entries.metric("Operaciones adicionales", additional["additional_trades"])
+        pnl.metric("P&L neto adicional", render_value("net_usd", additional["net_usd"]))
+        sessions.metric("Sesiones con varias operaciones", additional["sessions_with_additional_trades"])
+        maximum.metric("Máximo por sesión", additional["max_trades_per_session"])
+    if momentum := metrics.get("momentum_comparison"):
+        starts_at_fill = experiment == MACD_BREAKOUT_MOMENTUM
+        activation = "Activas desde el fill" if starts_at_fill else "Alcanzaron +1R"
+        for col, key, title in zip(
+            st.columns(4), ("armed_trades", "closed_early", "stops_avoided", "targets_2r_missed"),
+            (activation, "Cierres por momentum", "Stops evitados", "Objetivos 2R perdidos"), strict=True,
+        ):
+            col.metric(title, momentum[key])
+        giveback = momentum["early_giveback_usd"]
+        control = "VALUE-BREAKOUT" if starts_at_fill else "BASE"
+        st.caption(f"Beneficio devuelto en las operaciones con cierre anticipado · "
+                   f"{control} {giveback['base']:,.2f} USD · Momentum {giveback['variant']:,.2f} USD")
+    if entry_stop := metrics.get("entry_stop_comparison"):
+        for col, label, key in zip(st.columns(4), ("Stops movidos a entrada", "Salidas por el nuevo stop",
+                                                   "Stops ATR evitados", "Objetivos 2R perdidos"),
+                                   ("activated_trades", "entry_stop_exits", "initial_stops_avoided", "targets_2r_missed"),
+                                   strict=True):
+            col.metric(label, entry_stop[key])
+    if run["config"]["experiment"] == MACD_VALUE:
+        rejected, unavailable = st.columns(2)
+        rejected.metric("Cruces rechazados por VAH/VAL", metrics["signal_counts"]["value_area_rejected"])
+        unavailable.metric("Perfil previo indisponible", metrics["signal_counts"]["value_profile_unavailable"])
+    if breakout := metrics.get("breakout_selection_changes"):
+        rejected, skipped, replaced = st.columns(3)
+        rejected.metric("Cruces sin cierre fuera", metrics["signal_counts"]["value_breakout_rejected"])
+        skipped.metric("Sesiones descartadas frente a VALUE", breakout["control_only"])
+        replaced.metric("Sesiones con otro cruce", breakout["different_signal"])
+    if execution := metrics.get("execution_comparison"):
+        st.subheader("Ejecución de 1 min frente a 5 min")
+        differences = metrics["execution_changes"]
+        st.metric("Δ neto frente a 5 min", render_value("net_usd", execution["net_delta_usd"]))
+        if interval := execution["uncertainty"]["interval_95_usd"]:
+            st.caption(f"Control {execution['control_id'][:10]} · IC 95 % [{interval[0]:+.2f}, {interval[1]:+.2f}] USD por sesión")
+        st.dataframe(pd.DataFrame([differences]), hide_index=True, width="stretch")
+        if slippage := metrics.get("slippage_changes"):
+            st.write("Cambios frente al run de 0 ticks")
+            st.dataframe(pd.DataFrame([slippage]), hide_index=True, width="stretch")
+        if cohorts := metrics.get("value_cohorts"):
+            st.subheader("TEST y BREAKOUT")
+            st.caption("Drawdown por grupo calculado al cierre de las operaciones. Excursiones medias en puntos y R.")
+            st.dataframe(pd.DataFrame(cohorts), hide_index=True, width="stretch")
+            with st.expander("Grupos archivados con ejecución de 5 min"):
+                st.dataframe(pd.DataFrame(metrics["archived_value_cohorts"]), hide_index=True, width="stretch")
     st.dataframe(pd.Series({
         "Expectativa · R": metrics["expectancy_r"], "MFE medio · puntos": metrics["mean_mfe_points"],
         "MAE medio · puntos": metrics["mean_mae_points"], "Duración media · min": metrics["average_duration_minutes"],
@@ -393,15 +754,15 @@ def statistics(run):
     st.dataframe(streaks, width="stretch", hide_index=True)
 
 
-def minute_candle_figure(bars, *, macd_panel=False):
-    """Draw OHLC with SVG lines so each minute has an explicit body and wick."""
+def minute_candle_figure(bars, *, macd_panel=False, price_minutes=1):
+    """Draw OHLC with a body and wick sized to the displayed price timeframe."""
     heights = [.59, .16, .25] if macd_panel else [.76, .24]
     figure = make_subplots(rows=len(heights), cols=1, shared_xaxes=True, row_heights=heights, vertical_spacing=.045)
     times = ny_axis(bars["bar_start_utc"])
     candles = bars[["open", "high", "low", "close"]].itertuples(index=False, name=None)
     by_direction = {True: ([], [], [], []), False: ([], [], [], [])}
     hover_x, hover_y, hover_text = [], [], []
-    half_width = pd.Timedelta(seconds=18)
+    half_width = pd.Timedelta(seconds=18 * price_minutes)
     for stamp, (opening, high, low, close) in zip(times, candles, strict=True):
         wick_x, wick_y, body_x, body_y = by_direction[close >= opening]
         center = stamp.isoformat()
@@ -425,7 +786,7 @@ def minute_candle_figure(bars, *, macd_panel=False):
     direction = bars.close.gt(bars.open).astype(int) - bars.close.lt(bars.open).astype(int)
     delta = bars.volume * direction
     figure.add_bar(
-        x=times, y=delta.tolist(), customdata=bars.volume.tolist(), width=36_000,
+        x=times, y=delta.tolist(), customdata=bars.volume.tolist(), width=36_000 * price_minutes,
         name="Delta estimado", showlegend=False,
         marker_color=[GREEN if value > 0 else RED if value < 0 else "#64748b" for value in delta],
         hovertemplate="%{x|%H:%M} NY<br>Delta estimado %{y:+,.0f} contratos"
@@ -433,30 +794,320 @@ def minute_candle_figure(bars, *, macd_panel=False):
         row=2, col=1,
     )
     figure.update_yaxes(title_text="Delta estimado", zeroline=True, zerolinecolor="#64748b", row=2, col=1)
-    minute = pd.Timedelta(minutes=1)
+    interval = pd.Timedelta(minutes=price_minutes)
     figure.update_xaxes(type="date", rangeslider_visible=False,
-                        range=[(times[0] - minute).isoformat(), (times[-1] + minute).isoformat()])
+                        range=[(times[0] - interval).isoformat(), (times[-1] + interval).isoformat()])
     figure.update_xaxes(title_text="Hora de Nueva York", row=len(heights), col=1)
     return figure
 
 
-def show_candle_chart(figure, height=650):
+def show_candle_chart(figure, height=650, *, selection_key=None):
     st.caption("Delta estimado por vela. El volumen total se asigna en positivo si el cierre supera la apertura, "
                "en negativo si cierra por debajo y en cero si son iguales.")
-    chart(figure, height, "Puntos de índice")
+    return chart(figure, height, "Puntos de índice", selection_key=selection_key)
+
+
+def trade_fill_markers(figure, trades, *, directional, entry_sides=(1, -1), exits=True):
+    entries = ((trades[trades.direction.eq(1)], "Entrada LONG", "triangle-up", GREEN),
+               (trades[trades.direction.eq(-1)], "Entrada SHORT", "triangle-down", RED)) if directional else (
+                   (trades, "Fill de entrada", "triangle-up", GREEN),)
+    for (group, label, symbol, color), side in zip(entries, (1, -1)):
+        if not group.empty and side in entry_sides:
+            figure.add_scatter(x=ny_axis(group.entry_utc), y=group.entry.tolist(), name=label, mode="markers",
+                               marker=dict(size=10, symbol=symbol, color=color), row=1, col=1,
+                               hovertemplate="%{x|%H:%M} NY<br>Fill %{y:.2f}<extra>%{fullData.name}</extra>")
+    if exits and not trades.empty:
+        figure.add_scatter(x=ny_axis(trades.exit_utc), y=trades.exit.tolist(), name="Fill de salida", mode="markers",
+                           marker=dict(size=10, symbol="x", color=RED), row=1, col=1,
+                           text=[f"{row.reason} · {row.net_usd:+.2f} USD netos" for row in trades.itertuples()],
+                           hovertemplate="%{x|%H:%M} NY<br>Fill %{y:.2f}<br>%{text}<extra></extra>")
+
+
+def add_session_profile(figure, bars, opening, *, minutes, tick):
+    histogram = Counter()
+    snapshots = []
+    duration = pd.Timedelta(minutes=minutes)
+    for index, stamp in enumerate(bars.bar_start_utc):
+        if stamp != opening + index * duration:
+            break
+        histogram.update(uniform_histogram(bars.iloc[index:index + 1], tick))
+        if histogram.total() > 0:
+            profile = expand_value_area(histogram)
+            snapshots.append((stamp + duration, profile.vah * tick, profile.val * tick, profile.poc * tick))
+    if not snapshots:
+        return
+    times, vah, val, poc = zip(*snapshots, strict=True)
+    for label, prices, color in (("VAH", vah, "#95aacd"), ("VAL", val, "#88b8af"), ("POC", poc, "#c3a669")):
+        figure.add_scatter(x=ny_axis(times), y=prices, name=label, mode="lines", zorder=-1,
+                           line=dict(color=color, width=1.5, shape="hv", dash="dot"), opacity=.8,
+                           hovertemplate="%{x|%H:%M} NY<br>" + label + " %{y:,.2f}<extra></extra>", row=1, col=1)
+    st.caption("VAH, VAL y POC del perfil acumulado de la sesión, disponibles al cierre de cada vela.")
+
+
+def rejection_reason(status, direction):
+    if status == "value_breakout_filter":
+        return "El cierre no superó el VAH" if direction == 1 else "El cierre no perforó el VAL"
+    if status == "value_reversal_filter":
+        return "El mínimo no alcanzó el VAL" if direction == 1 else "El máximo no alcanzó el VAH"
+    if status == "value_pre_cross_reversal_filter":
+        return "El mínimo no perforó el VAL" if direction == 1 else "El máximo no superó el VAH"
+    if status == "pre_cross_tuning_filter":
+        return "Penetración del área de valor o retroceso del histograma insuficiente"
+    return {
+        "value_area_filter": "La vela no tocó el límite del área de valor",
+        "value_profile_unavailable": "Perfil de volumen no disponible",
+        "position_open": "Ya había una posición abierta",
+        "session_limit": "Límite de operaciones de la sesión alcanzado",
+        "entry_risk": "Riesgo inicial fuera del rango permitido",
+        "atr_warmup": "ATR aún no disponible",
+        "missing_entry_bar": "Vela de ejecución no disponible",
+        "histogram_filter": "Color del histograma fuera del filtro",
+        "zero_line_filter": "MACD en el lado incorrecto de la línea cero",
+    }.get(status, status)
+
+
+def add_discarded_signal_markers(figure, signals, left, right):
+    if not {"status", "signal_close", "direction"} <= set(signals):
+        return None
+    discarded = signals.loc[signals.signal_utc.between(left, right, inclusive="left")
+                            & signals.status.notna() & signals.status.ne("filled")].sort_values("signal_utc")
+    if discarded.empty:
+        return None
+    times = ny_axis(discarded.signal_utc)
+    sides = discarded.direction.map({1: "LONG", -1: "SHORT"}).fillna("—")
+    reasons = [rejection_reason(row.status, row.direction) for row in discarded.itertuples(index=False)]
+    figure.add_scatter(x=times, y=discarded.signal_close.tolist(), name="Señales descartadas", mode="markers",
+                       marker=dict(symbol="diamond-open", color="#87638d", size=11),
+                       customdata=list(zip(sides, reasons, strict=True)), row=1, col=1,
+                       hovertemplate="%{x|%H:%M} NY · %{customdata[0]}<br>%{customdata[1]}"
+                                     "<br>Cierre %{y:,.2f}<extra></extra>")
+    return pd.DataFrame({"Hora NY": times.strftime("%H:%M"), "Dirección": sides.tolist(),
+                         "Cierre de señal": discarded.signal_close.tolist(), "Motivo": reasons})
+
+
+def full_session_view(run, trades, *, is_macd):
+    dates = trades.entry_utc.dt.tz_convert(NY).dt.date
+    day = st.selectbox("Sesión NY", sorted(dates.unique()),
+                       format_func=lambda value: value.strftime("%d/%m/%Y"), key="candle_session_date")
+    trades = trades.loc[dates.eq(day)].sort_values("entry_utc")
+    left, right = regular_session_bounds(day)
+    first_trade = trades.iloc[0]
+    if trades[["publisher_id", "instrument_id"]].drop_duplicates().shape[0] != 1:
+        raise ValueError("Las operaciones de la sesión pertenecen a distintos contratos")
+
+    rules = run["config"].get("rules", {})
+    native = is_macd and rules.get("execution_mode") == "single_timeframe"
+    price_minutes = rules["execution_minutes"] if native else 1
+    if is_macd:
+        indicator = read_macd_indicator(run)
+        indicator = indicator.loc[indicator.bar_open_utc.ge(left) & indicator.available_utc.le(right)]
+    if native:
+        price_bars = indicator.rename(columns={"bar_open_utc": "bar_start_utc"})
+        if price_bars.empty:
+            raise ValueError("El run carece de velas archivadas para esta sesión")
+        validate_candle_identity(price_bars, first_trade)
+        missing = missing_candles(price_bars, left, right, minutes=price_minutes)
+    else:
+        directory = st.text_input("Ruta alternativa del snapshot Parquet").strip() or None
+        price_bars, missing = candle_session(run, first_trade, directory)
+        if is_macd:
+            indicator = indicator.loc[indicator.publisher_id.eq(first_trade.publisher_id)
+                                      & indicator.instrument_id.eq(first_trade.instrument_id)]
+    if missing:
+        st.warning(f"Faltan {missing} velas de {price_minutes} min en la sesión regular.")
+    count, pnl = st.columns(2)
+    count.metric("Operaciones en la sesión", len(trades))
+    pnl.metric("P&L neto de la sesión", render_value("net_profit_usd", trades.net_usd.sum()))
+    st.caption(f"Sesión regular de 09:30 a 16:00 NY · Velas de {price_minutes} min")
+    figure = minute_candle_figure(price_bars, macd_panel=is_macd, price_minutes=price_minutes)
+    figure.update_xaxes(range=[stamp.isoformat() for stamp in ny_axis([
+        left - pd.Timedelta(seconds=18 * price_minutes), right,
+    ])])
+    profile_bars, profile_minutes = price_bars, price_minutes
+    if is_macd:
+        profile_minutes = rules["indicator_minutes"]
+        profile_bars = indicator.rename(columns={"bar_open_utc": "bar_start_utc"})
+        add_macd_panel(figure, indicator, profile_minutes, native=native)
+    add_session_profile(figure, profile_bars, left, minutes=profile_minutes, tick=rules.get("tick_points", .25))
+    signals = read_table(run, "signals.csv", ("signal_utc",))
+    if {"publisher_id", "instrument_id"} <= set(signals):
+        signals = signals.loc[signals.publisher_id.eq(first_trade.publisher_id)
+                              & signals.instrument_id.eq(first_trade.instrument_id)]
+    discarded = add_discarded_signal_markers(figure, signals, left, right)
+    trade_fill_markers(figure, trades, directional=True)
+    show_candle_chart(figure, 850 if is_macd else 650)
+    trade_table(trades)
+    if discarded is not None:
+        with st.expander(f"Señales descartadas ({len(discarded)})"):
+            st.dataframe(discarded, hide_index=True, width="stretch")
+
+
+def ml_prediction_layers(figure, data, signals, shown):
+    reasons = signals.drop_duplicates("signal_utc").set_index("signal_utc")["status"]
+    for name, side, color, marker in (("long", 1, GREEN, "circle-open"), ("short", -1, RED, "square-open")):
+        direction = name.upper()
+        if shown[f"target_{name}"]:
+            column = f"target_{name}"
+            historical = data.loc[data[column].eq(1) if column in data else data.target.eq(side)]
+            if not historical.empty:
+                figure.add_scatter(x=ny_axis(historical.bar_open_utc), y=historical.close.tolist(),
+                                   name=f"Target {direction} retrospectivo", mode="markers",
+                                   marker=dict(color=color, size=11, symbol="diamond-open"),
+                                   customdata=historical.available_utc.astype(str).tolist(),
+                                   hovertemplate=f"Target {direction} retrospectivo" + "<br>%{x|%H:%M} NY"
+                                                 "<br>Etiqueta de análisis histórico<extra></extra>", row=1, col=1)
+        if shown[f"prediction_{name}"]:
+            positive = data.loc[data[f"pred_{name}"].eq(1)]
+            if not positive.empty:
+                hover = list(zip(positive.available_utc.astype(str).tolist(),
+                                 positive[f"score_{name}"].tolist(),
+                                 positive.available_utc.map(reasons).fillna("Fuera de ventana de entrada").tolist(),
+                                 strict=True))
+                figure.add_scatter(x=ny_axis(positive.available_utc), y=positive.close.tolist(),
+                                   name=f"Predicción {direction}", mode="markers",
+                                   marker=dict(color=color, size=10, symbol=marker), customdata=hover,
+                                   hovertemplate=f"Predicción {direction} · confirmada" + " %{x|%H:%M} NY"
+                                                 "<br>Score %{customdata[1]:.3f}<br>%{customdata[2]}<extra></extra>",
+                                   row=1, col=1)
+            figure.add_scatter(x=ny_axis(data.available_utc), y=data[f"score_{name}"].tolist(),
+                               name=f"Score {direction}", mode="lines", line=dict(color=color, shape="hv"),
+                               row=3, col=1)
+    if "score_flat" in data:
+        figure.add_scatter(x=ny_axis(data.available_utc), y=data.score_flat.tolist(), name="Score FLAT",
+                           mode="lines", line=dict(color="#788392", shape="hv"), row=3, col=1)
+    figure.update_yaxes(title_text="Score" if "score_flat" in data else "Score ponderado", range=[0, 1], row=3, col=1)
+
+
+def ml_candle_view(run):
+    st.header("Velas y decisiones LightGBM")
+    rules, config = run["config"]["rules"], run["config"]
+    features = list(rules["feature_columns"])
+    if "combined_indicator_weights" in rules and "combined_indicator" not in features:
+        features.append("combined_indicator")
+    minutes = rules["execution_minutes"]
+    candles = read_macd_indicator(run)
+    candles = candles.loc[candles.session.between(config["start_ny"][:10], config["end_ny_exclusive"][:10], inclusive="left")]
+    if candles.empty:
+        st.info("La ejecución carece de velas en el periodo.")
+        return
+    trades = read_trades(run)
+    view = st.radio("Ver", ("Sesión completa", "Operaciones"), horizontal=True, key="ml_candle_mode")
+    if view == "Operaciones":
+        trades = filtered_trades(trades, "ml_candles")
+        if trades.empty:
+            st.info("La selección no contiene operaciones.")
+            return
+        index = st.selectbox("Operación", trades.index, key="ml_trade", format_func=lambda key: (
+            f"{trades.at[key, 'entry_utc'].tz_convert(NY):%d/%m/%Y %H:%M} · {trades.at[key, 'net_usd']:+.2f} USD"))
+        trades = trades.loc[[index]]
+        trade = trades.iloc[0]
+        day = str(trade.entry_utc.tz_convert(NY).date())
+    else:
+        day = st.selectbox("Sesión NY", sorted(candles.session.unique()), key="ml_session_date")
+        trades = trades.loc[trades.entry_utc.dt.tz_convert(NY).dt.strftime("%Y-%m-%d").eq(day)]
+    data = candles.loc[candles.session.eq(day)]
+    if view == "Operaciones":
+        padding = pd.Timedelta(minutes=4 * minutes)
+        data = data.loc[data.bar_open_utc.ge(pd.Timestamp(trade.indicator_open_utc) - padding)
+                        & data.available_utc.le(trade.exit_utc + padding)]
+    if data.empty:
+        st.info("Faltan las velas archivadas de la selección.")
+        return
+    signals = read_table(run, "signals.csv", ("signal_utc",))
+    signals = signals.loc[signals.signal_utc.isin(data.available_utc)]
+    target_area, model_area, trades_area = st.columns(3)
+    controls = {}
+    for area, widgets in (
+        (target_area, (("target_long", "Target LONG", False), ("target_short", "Target SHORT", False))),
+        (model_area, (("prediction_long", "Predicciones LONG", True), ("prediction_short", "Predicciones SHORT", True))),
+        (trades_area, (("entry_long", "Entradas LONG", True), ("entry_short", "Entradas SHORT", True),
+                       ("exits", "Salidas", True), ("stop", "Stop-loss", True), ("target", "Take-profit", True))),
+    ):
+        for key, label, default in widgets:
+            controls[key] = area.checkbox(label, value=default, key=f"ml_show_{key}")
+    figure = minute_candle_figure(data.rename(columns={"bar_open_utc": "bar_start_utc"}),
+                                 macd_panel=True, price_minutes=minutes)
+    ml_prediction_layers(figure, data, signals, controls)
+    sides = [side for side, name in ((1, "long"), (-1, "short")) if controls[f"entry_{name}"]]
+    trade_fill_markers(figure, trades, directional=True, entry_sides=sides, exits=controls["exits"])
+    for field, label, color in (("stop", "Stop-loss", RED), ("target", "Take-profit", GREEN)):
+        if controls[field]:
+            for position, row in enumerate(trades.itertuples(index=False)):
+                updates = json.loads(row.trailing_stop_history) if field == "stop" and hasattr(row, "trailing_stop_history") else []
+                times = [row.entry_utc, *(pd.Timestamp(stamp) for stamp, _ in updates), row.exit_utc]
+                levels = [getattr(row, field), *(stop for _, stop in updates)]
+                figure.add_scatter(x=ny_axis(times), y=[*levels, levels[-1]], name=label, legendgroup=field,
+                                   showlegend=position == 0, mode="lines", line=dict(color=color, dash="dash", shape="hv"),
+                                   row=1, col=1)
+    selection = show_candle_chart(figure, 830, selection_key=f"ml_chart_{run['id']}_{day}_{view}")
+    st.caption("Los targets se dibujan en la vela etiquetada. Las predicciones aparecen cuando el cierre las hace disponibles.")
+    points = selection.selection.points if selection else []
+    if points:
+        point = points[-1]
+        trace = figure.data[point["curve_number"]]
+        stamp = pd.Timestamp(point["x"])
+        stamp = stamp.tz_localize(NY) if stamp.tzinfo is None else stamp.tz_convert(NY)
+        st.write(f"{trace.name or 'Vela'} · {stamp:%d/%m/%Y %H:%M} NY")
+        if "customdata" in point and (trace.name or "").startswith(("Target ", "Predicción ")):
+            custom = point["customdata"]
+            available = pd.Timestamp(custom[0] if isinstance(custom, list) else custom)
+            row = data.loc[data.available_utc.eq(available)]
+            targets = [column for column in ("target", "target_long", "target_short") if column in row]
+            st.dataframe(row[["available_utc", *targets, "decision", *features,
+                              "score_long", "score_short"]], hide_index=True, width="stretch")
+            if isinstance(custom, list):
+                st.write(custom[-1])
+            elif "score_flat" in data:
+                st.write("Etiqueta de una operación hipotética que alcanzó el objetivo de 2R.")
+            elif "target_long" in targets:
+                st.write("Etiqueta de una operación hipotética con P&L neto positivo.")
+            else:
+                st.write("Etiqueta retrospectiva propagada desde un extremo aceptado por el movimiento futuro de diez cierres.")
+        else:
+            selected_trades = trades.loc[trades.entry_utc.eq(stamp) | trades.exit_utc.eq(stamp)]
+            if not selected_trades.empty:
+                trade_table(selected_trades)
+            if (trace.name or "").startswith("Entrada "):
+                entry_signal = signals.loc[signals.signal_utc.eq(stamp) & signals.status.eq("filled")]
+                if not entry_signal.empty:
+                    st.caption("Se ejecutó una sola predicción direccional, con la otra dirección en cero.")
+                    st.dataframe(entry_signal[["decision", "pred_long", "pred_short", *features,
+                                               "score_long", "score_short"]], hide_index=True, width="stretch")
+    if not trades.empty:
+        trade_table(trades)
+    with st.expander("Features, scores, targets retrospectivos y estado operativo"):
+        targets = [column for column in ("target", "target_long", "target_short") if column in data]
+        scores = [column for column in ("score_long", "score_short", "score_flat", "confidence") if column in data]
+        columns = ["bar_open_utc", "available_utc", *features, "pred_long", "pred_short", *scores, *targets, "decision"]
+        display = data[columns].copy()
+        display["Estado de ejecución"] = display.available_utc.map(signals.set_index("signal_utc").status)
+        for name in ("bar_open_utc", "available_utc"):
+            display[name] = display[name].dt.tz_convert(NY).dt.strftime("%H:%M:%S")
+        st.dataframe(display, hide_index=True, width="stretch")
 
 
 def candle_view(run):
-    st.header("Visor de operaciones")
     strategy = run["config"].get("experiment")
+    if strategy in ML_EXPERIMENTS:
+        ml_candle_view(run)
+        return
+    st.header("Visor de operaciones")
     is_var = strategy in VAR_EXPERIMENTS
-    is_macd = strategy in {MACD, MACD_BASE}
-    if is_var and st.radio("Ver", ("Operaciones", "Setups descartados"), horizontal=True) == "Setups descartados":
+    value_entry = has_value_entry_filter(run["config"])
+    is_macd = strategy in MACD_EXPERIMENTS or value_entry
+    views = ("Operaciones", "Sesión completa", "Setups descartados") if is_var else ("Operaciones", "Sesión completa")
+    view = st.radio("Ver", views, horizontal=True, key="candle_view_mode")
+    if view == "Setups descartados":
         var_discarded(run)
         return
-    trades = filtered_trades(read_trades(run), "candles")
+    trades = read_trades(run)
+    if view == "Operaciones":
+        trades = filtered_trades(trades, "candles")
     if trades.empty:
         st.info("La selección no contiene operaciones.")
+        return
+    if view == "Sesión completa":
+        full_session_view(run, trades, is_macd=is_macd)
         return
     trade_table(trades)
     def label(index):
@@ -470,13 +1121,44 @@ def candle_view(run):
                           (signals["publisher_id"] == trade["publisher_id"]) &
                           (signals["direction"] == trade["direction"])]
     signal = matched.iloc[0] if len(matched) == 1 else None
-    directory = st.text_input("Ruta alternativa del snapshot Parquet").strip() or None
-    bars, missing = candle_window(run, trade, signal, directory)
-    if missing:
-        st.warning(f"Faltan {missing} minutos en la ventana mostrada.")
-    figure = minute_candle_figure(bars, macd_panel=is_macd)
+    rules = run["config"].get("rules", {})
+    single_timeframe = is_macd and rules.get("execution_mode") == "single_timeframe"
+    price_minutes = rules["execution_minutes"] if single_timeframe else 1
+    if single_timeframe:
+        width = pd.Timedelta(minutes=price_minutes)
+        left = pd.Timestamp(trade.indicator_open_utc) - width
+        right = trade.exit_utc + width
+    else:
+        directory = st.text_input("Ruta alternativa del snapshot Parquet").strip() or None
+        price_bars, missing = candle_window(run, trade, signal, directory)
+        if missing:
+            st.warning(f"Faltan {missing} minutos en la ventana mostrada.")
+        left = price_bars.bar_start_utc.min()
+        right = price_bars.bar_start_utc.max() + pd.Timedelta(minutes=1)
     if is_macd:
-        macd_overlay(figure, run, bars, trade)
+        timeframe = rules["indicator_minutes"]
+        native = False
+        if timeframe > 1 and not single_timeframe:
+            chart_timeframe = st.radio("Velas de precio", (1, timeframe),
+                                       format_func=lambda size: "1 minuto" if size == 1 else f"{size} minutos (MACD)",
+                                       horizontal=True)
+            native = chart_timeframe == timeframe
+        indicator = read_macd_indicator(run)
+        visible = (indicator.bar_open_utc.ge(left) & indicator.available_utc.le(right)
+                   & indicator.publisher_id.eq(trade.publisher_id) & indicator.instrument_id.eq(trade.instrument_id))
+        indicator = indicator.loc[visible]
+        if single_timeframe and indicator.empty:
+            raise ValueError("El run no contiene velas de ejecución para esta operación.")
+        if (single_timeframe or native) and not indicator.empty:
+            price_bars = indicator.rename(columns={"bar_open_utc": "bar_start_utc"})
+            price_minutes = timeframe
+        elif native:
+            st.info("La ventana solo contiene velas de precio de un minuto.")
+            native = False
+    figure = minute_candle_figure(price_bars, macd_panel=is_macd, price_minutes=price_minutes)
+    if is_macd:
+        macd_overlay(figure, indicator, trade, timeframe, price_minutes=price_minutes, native=native,
+                     show_one_r=strategy == MACD_MOMENTUM)
     if signal is not None:
         figure.add_scatter(x=ny_axis([signal["signal_utc"]]), y=[signal["signal_close"]],
                            name="Señal confirmada", mode="markers", marker=dict(size=13, symbol="diamond", color=BLUE))
@@ -484,7 +1166,6 @@ def candle_view(run):
                             ("val", "VAL anterior"), ("vah", "VAH anterior"), ("poc", "POC anterior")):
             if field in signal and pd.notna(signal[field]):
                 figure.add_hline(y=signal[field], annotation_text=text, line_dash="dot", line_color=BLUE, row=1, col=1)
-        rules = run["config"].get("rules", {})
         if rules.get("range_start") and rules.get("range_end"):
             entry_date = trade["entry_utc"].tz_convert(NY).date()
             figure.add_vrect(x0=f"{entry_date} {rules['range_start']}", x1=f"{entry_date} {rules['range_end']}",
@@ -492,22 +1173,19 @@ def candle_view(run):
         if is_var:
             rejection = pd.to_datetime(signal["rejection_bar_utc"], utc=True)
             confirmation = pd.to_datetime(signal["confirmation_bar_utc"], utc=True)
-            var_overlay(figure, bars, json.loads(signal["frozen_profile_json"]), rejection, confirmation, trade)
-        elif pd.notna(signal.get("reference_source")):
-            fvab_002_overlay(figure, signal, trade, bars)
+            var_overlay(figure, price_bars, json.loads(signal["frozen_profile_json"]), rejection, confirmation, trade)
+        elif strategy in MACD_VALUE_EXPERIMENTS or value_entry:
+            available = pd.Timestamp(signal["profile_available_utc"])
+            for key, name, color in (("profile_vah", "VAH de la señal", BLUE), ("profile_val", "VAL de la señal", GREEN)):
+                figure.add_scatter(x=ny_axis([available, signal["signal_utc"]]), y=[signal[key]] * 2,
+                                   name=name, mode="lines", line=dict(color=color, dash="dash"), row=1, col=1)
+            if pd.notna(trade.get("value_signal_class")):
+                st.caption(f"Señal {trade['value_signal_class']} · niveles fijados al abrir la vela de señal de {timeframe} min")
+        elif not is_macd and pd.notna(signal.get("reference_source")):
+            fvab_002_overlay(figure, signal, trade, price_bars)
     else:
         st.warning("No se encontró una señal inequívoca para esta operación.")
-    for field, text, color in (("entry", "Fill de entrada", GREEN), ("exit", "Fill de salida", RED)):
-        if is_macd and field == "entry":
-            text = "Entrada LONG" if trade.direction == 1 else "Entrada SHORT"
-        hover = {}
-        if is_macd and field == "exit":
-            hover = dict(text=[f"{trade['reason']} · {trade['net_usd']:+.2f} USD netos"],
-                         hovertemplate="%{x|%H:%M} NY<br>Fill %{y:.2f}<br>%{text}<extra></extra>")
-        figure.add_scatter(x=ny_axis([trade[field + "_utc"]]), y=[trade[field]], name=text,
-                           mode="markers", marker=dict(size=10, symbol=(
-                               "triangle-down" if is_macd and trade.direction == -1 else "triangle-up"
-                           ) if field == "entry" else "x", color=color), **hover)
+    trade_fill_markers(figure, trades.loc[[trade.name]], directional=is_macd)
     if pd.notna(trade.get("invalidation_available_utc")):
         stamp = pd.to_datetime(trade["invalidation_available_utc"], utc=True)
         figure.add_scatter(x=ny_axis([stamp]), y=[trade["invalidation_close"]],
@@ -516,47 +1194,67 @@ def candle_view(run):
     for field, text, color in (("stop", "Stop", RED), ("target", "Objetivo", GREEN)):
         if not (is_var or is_macd) and pd.notna(trade[field]):
             figure.add_hline(y=trade[field], annotation_text=text, line_dash="dash", line_color=color, row=1, col=1)
-    st.caption("La señal se confirma al cierre. Su timestamp puede coincidir con la apertura modelada del minuto siguiente.")
+    st.caption("La señal se confirma al cierre. Su timestamp puede coincidir con la apertura de la siguiente vela de ejecución.")
     if is_var or is_macd:
         st.caption(f"Salida · {trade['reason']} · P&L neto {trade['net_usd']:+.2f} USD")
     show_candle_chart(figure, 850 if is_macd else 650)
 
 
-def macd_overlay(figure, run, bars, trade):
-    timeframe = run["config"]["rules"]["indicator_minutes"]
-    data = read_macd_indicator(run)
-    visible = (data.bar_open_utc.ge(bars.bar_start_utc.min())
-               & data.available_utc.le(bars.bar_start_utc.max() + pd.Timedelta(minutes=1)))
-    data = data.loc[visible & data.publisher_id.eq(trade.publisher_id) & data.instrument_id.eq(trade.instrument_id)]
-    x = ny_axis(data.bar_open_utc)
+def add_macd_panel(figure, data, timeframe, *, native):
+    timestamp = "bar_open_utc" if native else "available_utc"
+    x = ny_axis(data[timestamp])
+    opens = data.bar_open_utc.dt.tz_convert(NY).dt.strftime("%H:%M")
     closes = data.available_utc.dt.tz_convert(NY).dt.strftime("%H:%M")
-    candle_time = "Vela %{x|%H:%M}–%{customdata} NY<br>"
+    intervals = (opens + "–" + closes).tolist()
+    candle_time = "Vela %{customdata} NY<br>"
     colors = {"AQUA": "#0cb9b0", "BLUE": "#3564da", "RED": "#dc4855", "MAROON": "#702744", "YELLOW": "#e7a829"}
     figure.add_bar(x=x, y=data.histogram, marker_color=data.histogram_state.map(colors).fillna("#cbd5e1").tolist(),
-                   width=timeframe * 39_000, name="Histograma MACD", text=data.histogram_state,
-                   customdata=closes.tolist(),
+                   width=(timeframe if native else 1) * 39_000, name="Histograma MACD",
+                   text=data.histogram_state, customdata=intervals,
                    hovertemplate=candle_time + "%{text} · Histograma %{y:.4f}<extra></extra>", row=3, col=1)
     for column, title, color in (("macd", "MACD", BLUE), ("signal", "Signal SMA 9", "#a57619")):
-        figure.add_scatter(x=x, y=data[column], name=title, mode="lines", line=dict(color=color),
-                           customdata=closes.tolist(),
+        figure.add_scatter(x=x, y=data[column], name=title, mode="lines",
+                           line=dict(color=color, shape="linear" if native else "hv"), customdata=intervals,
                            hovertemplate=candle_time + f"{title} " + "%{y:.4f}<extra></extra>",
                            row=3, col=1)
     for side, title, color in ((1, "Cruce alcista", GREEN), (-1, "Cruce bajista", RED)):
         crosses = data.loc[data.cross.eq(side)]
-        figure.add_scatter(x=ny_axis(crosses.bar_open_utc), y=crosses.signal.tolist(), name=title, mode="markers",
+        figure.add_scatter(x=ny_axis(crosses[timestamp]), y=crosses.signal.tolist(), name=title, mode="markers",
                            marker=dict(color=color, size=9, symbol="circle"),
-                           customdata=closes.loc[crosses.index].tolist(),
+                           customdata=(opens.loc[crosses.index] + "–" + closes.loc[crosses.index]).tolist(),
                            hovertemplate=candle_time + f"{title} confirmado al cierre" + "<extra></extra>",
                            row=3, col=1)
     figure.add_hline(y=0, line_dash="dot", line_color="#64748b", row=3, col=1)
     figure.update_yaxes(title_text=f"MACD · {timeframe} min", row=3, col=1)
+
+
+def macd_overlay(figure, data, trade, timeframe, *, price_minutes, native, show_one_r):
+    add_macd_panel(figure, data, timeframe, native=native)
+    if show_one_r and pd.notna(armed := trade.get("momentum_armed_utc")):
+        level = trade.entry + trade.direction * trade.initial_risk_points
+        figure.add_scatter(x=ny_axis([pd.Timestamp(armed)]), y=[level], name="+1R observado", mode="markers",
+                           marker=dict(symbol="diamond-open", color="#a57619", size=11), row=1, col=1)
+    if pd.notna(momentum := trade.get("momentum_signal_utc")):
+        confirmed = data.loc[data.available_utc.eq(pd.Timestamp(momentum))]
+        figure.add_scatter(x=ny_axis(confirmed.available_utc), y=confirmed.histogram.tolist(),
+                           name="Pérdida de momentum confirmada", mode="markers",
+                           marker=dict(symbol="x", color="#a57619", size=10), row=3, col=1)
     start, available_at = ny_axis([pd.Timestamp(trade.indicator_open_utc), trade.signal_utc])
     figure.add_vrect(x0=start, x1=available_at, fillcolor=BLUE, opacity=.10, line_width=0, row=1, col=1)
-    for key, label, color in (("stop", "Stop ATR", RED), ("target", "Objetivo 2R", GREEN)):
-        figure.add_scatter(x=ny_axis([trade.entry_utc, trade.exit_utc]), y=[trade[key]] * 2, name=label,
+    active_at = trade.get("entry_stop_active_utc")
+    stop_until = pd.Timestamp(active_at) if pd.notna(active_at) else trade.exit_utc
+    for key, label, color, end in (("stop", "Stop ATR", RED, stop_until), ("target", "Objetivo 2R", GREEN, trade.exit_utc)):
+        figure.add_scatter(x=ny_axis([trade.entry_utc, end]), y=[trade[key]] * 2, name=label,
                            mode="lines", line=dict(color=color, dash="dash"))
+    if pd.notna(active_at):
+        figure.add_scatter(x=ny_axis([stop_until, trade.exit_utc]), y=[trade.active_stop_at_exit] * 2,
+                           name="Stop al precio de entrada", mode="lines+markers", line=dict(color=RED, dash="dot"),
+                           row=1, col=1)
     setup = data.loc[data.available_utc.eq(trade.signal_utc)]
-    st.caption("El MACD se dibuja en la apertura de cada vela. Su valor y el cruce se confirman al cierre.")
+    st.caption(
+        "Cada punto se dibuja sobre su vela de precio. El valor del MACD se confirma al cierre."
+        if native else f"Velas de precio de {price_minutes} min. El MACD de {timeframe} min se muestra al confirmarse."
+    )
     with st.expander(f"Vela MACD de señal · {timeframe} min"):
         table = setup[["bar_open_utc", "available_utc", "open", "high", "low", "close", "macd", "signal",
                        "histogram", "histogram_state", "atr"]].copy()
@@ -894,22 +1592,32 @@ def main():
     st.set_page_config(page_title="Laboratorio cuantitativo", layout="wide")
     st.title("Laboratorio cuantitativo")
     catalog = Catalog()
-    experiments = catalog.experiments()
     page = st.sidebar.radio("Vista", (
         "Explorador", "Resumen", "Estadística", "Velas", "Comparador", "Auditoría FVAB", "Diagnóstico F1",
     ))
+    if page == "Explorador":
+        st.header("Experimentos")
+    filter_area = st if page == "Explorador" else st.sidebar
+    positive_only = filter_area.checkbox("Solo P&L neto positivo", value=True, key="positive_runs_only")
     try:
+        matching_runs = catalog.runs()
+        empty_message = "Aún no hay ejecuciones registradas."
+        if page == "Explorador" and matching_runs:
+            matching_runs = filter_explorer_runs(matching_runs)
+            empty_message = "No hay ejecuciones para los filtros seleccionados."
+        runs = [run for run in matching_runs if positive_net_run(run)] if positive_only else matching_runs
+        if matching_runs and positive_only:
+            empty_message = "No hay ejecuciones con P&L neto positivo."
         if page == "Explorador":
-            if run := explorer(catalog, experiments):
+            if run := explorer(catalog, catalog.experiments(), matching_runs, runs, empty_message):
                 summary(run)
         elif page == "Comparador":
-            comparator(catalog.runs())
+            comparator(runs)
         elif page == "Diagnóstico F1":
-            diagnostics_view(catalog.runs())
+            diagnostics_view(runs)
         else:
-            runs = catalog.runs()
             if not runs:
-                st.info("Registra una ejecución para consultar los resultados.")
+                st.info(empty_message)
                 return
             mapping = {run["id"]: run for run in runs}
             run = select_run(mapping, "Ejecución")

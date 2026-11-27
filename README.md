@@ -39,6 +39,8 @@ El experimento [MES-VAR-001](docs/mes_var_001.md) investiga rechazos del área d
 valor actual con confirmación de un minuto y ejecución causal.
 El experimento [MES-MACD-MTF-001](docs/mes_macd_mtf_001.md) compara cruces
 MACD/SMA con y sin requisito de color del histograma.
+El experimento [MES-ML-CLASSIFIER-001](docs/mes_ml_classifier_001.md) entrena
+clasificadores LONG y SHORT con LightGBM y los compara con MACD-BASE.
 
 La estrategia experimental [MES ORB](strategies/mes_orb/README.md) permite comparar
 ORB básico y ORB con EMA. Sus [backtests se ejecutan manualmente en Cloud](strategies/mes_orb/BACKTEST.md).

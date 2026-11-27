@@ -110,7 +110,11 @@ def trade_statistics(trades):
     return trades, streaks.rename(columns={"first": "Resultado", "size": "Longitud"})
 
 
-def candle_window(run, trade, signal=None, directory=None):
+def regular_session_bounds(day):
+    return tuple(pd.Timestamp(f"{day} {clock}", tz=NY).tz_convert("UTC") for clock in ("09:30", "16:00"))
+
+
+def _verified_snapshot(run, directory):
     path = directory or run["dataset_dir"] or os.environ.get("MES_PARQUET_DIR")
     if not path:
         raise ValueError("Indica la ruta del snapshot Parquet")
@@ -123,6 +127,38 @@ def candle_window(run, trade, signal=None, directory=None):
     expected = run["config"].get("dataset", {}).get("snapshot_report_sha256")
     if expected is None or file_hash(quality) != expected:
         raise ValueError("No se puede verificar que el snapshot corresponda al run")
+    return path
+
+
+def _load_candles(path, trade, left, right):
+    bars = load_mes_bars(left, right, directory=path)
+    if bars.empty:
+        raise ValueError("El snapshot carece de velas en el intervalo solicitado")
+    validate_candle_identity(bars, trade)
+    return bars, missing_candles(bars, left, right, minutes=1)
+
+
+def validate_candle_identity(bars, trade):
+    for key in ("publisher_id", "instrument_id"):
+        if key not in bars or pd.isna(trade.get(key)) or not bars[key].eq(trade[key]).fillna(False).all():
+            raise ValueError("Las velas incluyen una identidad de contrato ausente o distinta")
+    if bars["bar_start_utc"].duplicated().any():
+        raise ValueError("Hay timestamps duplicados en el intervalo de velas")
+
+
+def missing_candles(bars, left, right, *, minutes):
+    expected = pd.date_range(left.floor("min"), right.ceil("min"), freq=f"{minutes}min", inclusive="left")
+    return len(expected.difference(bars["bar_start_utc"]))
+
+
+def candle_session(run, trade, directory=None):
+    path = _verified_snapshot(run, directory)
+    left, right = regular_session_bounds(trade["entry_utc"].tz_convert(NY).date())
+    return _load_candles(path, trade, left, right)
+
+
+def candle_window(run, trade, signal=None, directory=None):
+    path = _verified_snapshot(run, directory)
     entry, exit_at = trade["entry_utc"], trade["exit_utc"]
     signal_at = signal["signal_utc"] if signal is not None else entry
     if signal is not None:
@@ -137,14 +173,4 @@ def candle_window(run, trade, signal=None, directory=None):
     range_start = pd.Timestamp(f"{market_date} {rules['range_start']}", tz=NY).tz_convert("UTC") if rules.get("range_start") else None
     left = min(entry, signal_at, range_start or entry) - pd.Timedelta(minutes=5)
     right = max(entry, exit_at) + pd.Timedelta(minutes=6)
-    bars = load_mes_bars(left, right, directory=path)
-    if bars.empty:
-        raise ValueError("El snapshot carece de velas en el intervalo solicitado")
-    for key in ("publisher_id", "instrument_id"):
-        if key not in bars or pd.isna(trade.get(key)) or not bars[key].eq(trade[key]).fillna(False).all():
-            raise ValueError("Las velas incluyen una identidad de contrato ausente o distinta")
-    if bars["bar_start_utc"].duplicated().any():
-        raise ValueError("Hay timestamps duplicados en el intervalo de velas")
-    missing = len(pd.date_range(left.floor("min"), right.ceil("min"), freq="min", inclusive="left")
-                  .difference(bars["bar_start_utc"]))
-    return bars, missing
+    return _load_candles(path, trade, left, right)

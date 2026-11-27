@@ -97,7 +97,7 @@ def authorize(signal, stamp, open_price, assumptions):
     return engine.Position(direction, stamp, entry, stop, target), "filled"
 
 
-def exit_event(position, stamp, bar, noon, missing):
+def exit_event(position, stamp, bar, noon, missing, *, bar_duration=engine.MINUTE):
     if missing or stamp >= noon:
         return bar.open, stamp, "critical_gap" if missing else "session_close", False
     stop = engine._stop_reference(position, bar)
@@ -105,10 +105,10 @@ def exit_event(position, stamp, bar, noon, missing):
         bar.high >= position.target if position.direction == 1 else bar.low <= position.target
     )
     if stop is not None:
-        when = stamp if position.direction * (bar.open - position.stop) <= 0 else stamp + engine.MINUTE
+        when = stamp if position.direction * (bar.open - position.stop) <= 0 else stamp + bar_duration
         return stop, when, "stop", target
     if target:
-        return position.target, stamp + engine.MINUTE, "target_touch", False
+        return position.target, stamp + bar_duration, "target_touch", False
     return None
 
 
@@ -151,67 +151,80 @@ def _exit_pending_invalidation(position, stamp, opening, noon, reason=INVALIDATI
     return opening, stamp, reason, False
 
 
-def simulate_session(minutes, start, levels, assumptions, cash, initial_cash, counts, *,
-                     invalidation_exit=False, policy=None):
-    """Replay orders and protection minute by minute, with no synthetic prices."""
-    cutoff, noon = start + 24 * FIVE, start + 30 * FIVE
+def simulate_session(bars, start, levels, assumptions, cash, initial_cash, counts, *,
+                     invalidation_exit=False, policy=None, bar_duration=engine.MINUTE, allow_reentry=False,
+                     entry_cutoff=None, liquidation_time=None, stop_after_trade=False):
+    """Replay orders and protection on open-labeled OHLC bars."""
+    cutoff = start + 24 * FIVE if entry_cutoff is None else entry_cutoff
+    liquidation = start + 30 * FIVE if liquidation_time is None else liquidation_time
     machine = policy or Setups(levels["vah"], levels["val"], start, cutoff, counts)
     minute_policy = policy if getattr(policy, "observe_minutes", False) else None
+    if bar_duration != engine.MINUTE and (not minute_policy or invalidation_exit):
+        raise ValueError("This policy requires one-minute execution bars")
     invalidation_closes = (
-        engine.five_minute_bars(minutes.loc[start:noon - engine.MINUTE])["close"].to_dict()
+        engine.five_minute_bars(bars.loc[start:liquidation - engine.MINUTE])["close"].to_dict()
         if invalidation_exit else {}
     )
     if minute_policy:
-        candidates = minutes.loc[start:cutoff - engine.MINUTE]
-        closes = iter(zip(candidates.index + engine.MINUTE, candidates.itertuples(index=False), strict=True))
+        candidates = bars.loc[start:cutoff - bar_duration]
+        closes = iter(zip(candidates.index + bar_duration, candidates.itertuples(index=False), strict=True))
     else:
         closes = iter(engine.five_minute_bars(
-            minutes.loc[(minutes.index >= start) & (minutes.index < cutoff)]
+            bars.loc[(bars.index >= start) & (bars.index < cutoff)]
         ).iterrows())
     next_close = next(closes, None)
     signals, trades, equity = [], [], []
     position, signal, previous = None, None, None
-    for stamp, bar in zip(minutes.index, minutes.itertuples(index=False), strict=True):
-        if policy and previous is not None:
-            policy.update_profile(previous + engine.MINUTE)
-        # Read the completed five-minute window ending here before the new minute's OPEN.
-        while next_close and next_close[0] <= stamp and not trades and not position:
+
+    def enter_at_open(stamp, opening):
+        nonlocal next_close, signal
+        while next_close and next_close[0] <= stamp:
             closed, completed_bar = next_close
             next_close = next(closes, None)
             proposal = machine.observe(closed, completed_bar)
-            if proposal:
-                signal = proposal | levels
-                signals.append(signal)
-                if minute_policy:
-                    signal["status"] = minute_policy.request(signal, assumptions)
-                    if signal["status"] != "authorized":
-                        counts["rejected_entries"] += 1
-                        continue
-                position, signal["status"] = (
-                    policy.authorize(signal, stamp, bar.open, assumptions)
-                    if policy else authorize(signal, stamp, bar.open, assumptions)
-                )
-                if position:
-                    machine.close()
-                    break
-                counts["rejected_entries"] += 1
-        if stamp > cutoff:
-            machine.close()
+            if proposal is None:
+                continue
+            signal = proposal | levels
+            signals.append(signal)
+            if minute_policy:
+                signal["status"] = minute_policy.request(signal, assumptions)
+                if signal["status"] != "authorized":
+                    counts["rejected_entries"] += 1
+                    continue
+            filled, signal["status"] = (
+                policy.authorize(signal, stamp, opening, assumptions)
+                if policy else authorize(signal, stamp, opening, assumptions)
+            )
+            if filled:
+                machine.close()
+                return filled
+            counts["rejected_entries"] += 1
+        return None
+
+    def manage_position(stamp, bar):
+        nonlocal cash, position
         if position:
-            missing = stamp != position.entered_at and stamp != previous + engine.MINUTE
+            missing = stamp != position.entered_at and stamp != previous + bar_duration
             intent = None
             if invalidation_exit and previous is not None:
-                available = previous + engine.MINUTE
-                intent = _invalidation_intent(position, available, invalidation_closes.get(available), levels, noon)
+                available = previous + bar_duration
+                intent = _invalidation_intent(position, available, invalidation_closes.get(available), levels, liquidation)
             if policy and previous is not None and stamp != position.entered_at:
-                available = previous + engine.MINUTE
+                available = previous + bar_duration
                 intent = policy.exit_intent(position, available)
             protected = minute_policy.protection(position) if minute_policy else position
             opening_reason = intent["reason"] if intent and policy else INVALIDATION_EXIT if intent else None
             if minute_policy and missing:
                 opening_reason = "critical_gap"
-            event = (_exit_pending_invalidation(protected, stamp, bar.open, noon, opening_reason)
-                     if opening_reason else exit_event(protected, stamp, bar, noon, missing))
+            if intent and intent.get("preserve_open_protection") and not missing:
+                stop_at_open = protected.direction * (bar.open - protected.stop) <= 0
+                target_at_open = (protected.target is not None
+                                  and protected.direction * (bar.open - protected.target) >= 0)
+                if stop_at_open or target_at_open:
+                    opening_reason = None
+            event = (_exit_pending_invalidation(protected, stamp, bar.open, liquidation, opening_reason)
+                     if opening_reason else exit_event(protected, stamp, bar, liquidation, missing,
+                                                       bar_duration=bar_duration))
             if minute_policy and event and event[2] == "stop" and protected.stop != position.stop:
                 event = event[0], event[1], "trailing_stop", event[3]
             if policy:
@@ -229,17 +242,36 @@ def simulate_session(minutes, start, levels, assumptions, cash, initial_cash, co
                 trades.append(trade)
                 cash += trade["net_usd"]
                 position = None
+                return event[1] == stamp and not missing
+        return False
+
+    for stamp, bar in zip(bars.index, bars.itertuples(index=False), strict=True):
+        if policy and previous is not None:
+            policy.update_profile(previous + bar_duration)
+        if not position and (allow_reentry or not trades):
+            position = enter_at_open(stamp, bar.open)
+        if stamp > cutoff:
+            machine.close()
+        had_open_position = position is not None and position.entered_at < stamp
+        closed_at_open = manage_position(stamp, bar)
+        if allow_reentry and had_open_position:
+            # An opening exit frees the slot immediately. An intrabar exit cannot free it at the open.
+            if closed_at_open and stamp <= cutoff:
+                position = enter_at_open(stamp, bar.open)
+                manage_position(stamp, bar)
+            while next_close and next_close[0] <= stamp:
+                next_close = next(closes, None)
         previous = stamp
         mark = cash
         if position:
             mark += ((bar.close - position.entry) * position.direction * engine.MULTIPLIER
                      - assumptions.commission_per_side) * assumptions.contracts
-        if stamp <= noon or position or (trades and trades[-1]["exit_utc"] == stamp):
-            equity.append(dict(timestamp_utc=stamp + engine.MINUTE, equity_usd=mark,
+        if stamp <= liquidation or position or (trades and trades[-1]["exit_utc"] == stamp):
+            equity.append(dict(timestamp_utc=stamp + bar_duration, equity_usd=mark,
                                realized_net_usd=cash - initial_cash))
-        if stamp >= noon and not position:
+        if (stop_after_trade and trades) or (stamp >= liquidation and not position):
             break
-    if not trades and not position:
+    if (allow_reentry or not trades) and not position:
         while next_close:
             proposal = machine.observe(*next_close)
             if proposal:
