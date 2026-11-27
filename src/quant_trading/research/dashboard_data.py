@@ -8,6 +8,7 @@ import pandas as pd
 
 from quant_trading.data.databento_mes import load_mes_bars
 from quant_trading.research.catalog import ARTIFACTS, file_hash
+from quant_trading.research import mes_macd_mtf, mes_ml_classifier
 
 NY = "America/New_York"
 
@@ -48,6 +49,68 @@ def read_macd_indicator(run):
     for col in ("available_utc", "bar_open_utc"):
         indicator[col] = pd.to_datetime(indicator[col], utc=True, format="mixed")
     return indicator
+
+
+def read_ml_label_events(run, left, right):
+    """Read hypothetical label outcomes from the prediction bundle linked to a run."""
+    config = run["config"]
+    identifiers = [config.get(name, "") for name in ("model_id", "prediction_id")]
+    if any(len(value) != 64 or any(c not in "0123456789abcdef" for c in value) for value in identifiers):
+        raise ValueError("Falta una referencia válida al archivo de etiquetas ML")
+    root = Path(run["artifact_dir"]).resolve().parents[2]
+    directory = root / "predictions" / identifiers[0] / identifiers[1]
+    manifest_path = directory / "manifest.json"
+    if file_hash(manifest_path) != config.get("prediction_manifest_sha256"):
+        raise ValueError("El manifiesto de etiquetas ML difiere del registrado por la ejecución")
+    manifest = json.loads(manifest_path.read_bytes())
+    if manifest.get("id") != identifiers[1] or manifest.get("type") != "prediction":
+        raise ValueError("El archivo de etiquetas ML no corresponde a las predicciones")
+    for name in ("label_events.parquet", "prediction_config.json"):
+        if file_hash(directory / name) != manifest["sha256"].get(name):
+            raise ValueError(f"{name} difiere del manifiesto de etiquetas ML")
+    prediction = json.loads((directory / "prediction_config.json").read_bytes())
+    phase = config["period"].removeprefix("ml_")
+    if (prediction.get("model_id") != identifiers[0] or prediction.get("phase") != phase
+            or prediction.get("dataset") != config["dataset"]):
+        raise ValueError("Las etiquetas ML no corresponden al modelo, periodo y dataset de la ejecución")
+    events = pd.read_parquet(directory / "label_events.parquet", filters=[
+        ("available_utc", ">=", pd.Timestamp(left).to_pydatetime()),
+        ("available_utc", "<=", pd.Timestamp(right).to_pydatetime()),
+    ])
+    events["available_utc"] = pd.to_datetime(events.available_utc, utc=True)
+    if (events.duplicated(["available_utc", "direction"]).any()
+            or not events.period.eq(phase).all()):
+        raise ValueError("El archivo de etiquetas ML contiene eventos ambiguos o de otra partición")
+    return events
+
+
+def ml_indicator_values(indicator):
+    """Reconstruct display indicators over full archived segments, before slicing a session."""
+    required = {"segment", "available_utc", "open", "high", "low", "close", *mes_ml_classifier.FEATURE_COLUMNS}
+    if not required.issubset(indicator):
+        raise ValueError("Faltan velas, segmentos o variables archivadas para reconstruir los indicadores ML")
+    if indicator.empty or indicator.available_utc.duplicated().any() or not indicator.available_utc.is_monotonic_increasing:
+        raise ValueError("Los indicadores ML requieren velas ordenadas con timestamps únicos")
+    frames = []
+    for _, bars in indicator.groupby("segment", sort=False):
+        values = mes_macd_mtf.indicators(bars).assign(
+            ema9=bars.close.ewm(span=9, adjust=False).mean(), rsi14=mes_ml_classifier.rsi_wilder(bars.close),
+        )
+        distance = bars.close - values.ema9
+        previous = distance.shift()
+        values["ema9_cross"] = (distance.gt(0) & previous.le(0)).astype(int) - (distance.lt(0) & previous.ge(0)).astype(int)
+        calculated = {"macd_diff": values.histogram, "rsi_change": values.rsi14.diff(),
+                      "price_vs_ema9": distance / bars.close}
+        values["macd_atr"] = (values.macd / values.atr).where(values.atr.gt(0))
+        for name in ("macd_atr", "rsi14"):
+            if name in bars:
+                calculated[name] = values[name]
+        for name, computed in calculated.items():
+            known = bars[name].notna()
+            if not (computed.loc[known] - bars.loc[known, name]).abs().le(1e-9 + 1e-7 * bars.loc[known, name].abs()).all():
+                raise ValueError(f"El indicador reconstruido no coincide con {name}; revisa el calentamiento y los segmentos")
+        frames.append(values)
+    return pd.concat(frames).reindex(indicator.index)
 
 
 def integrity_messages(run):

@@ -83,6 +83,80 @@ cuyo P&L neto es mayor que cero. Desactívalo para consultar el historial comple
   En LightGBM, los controles independientes separan targets retrospectivos,
   predicciones, entradas, salidas, stop-loss y take-profit. La selección
   de una operación abre su ventana de velas, con sus features y scores.
+  En los modelos multicategoría, **Predicciones a mostrar** permite elegir
+  **Con filtro de confianza** o **Todas (sin filtro de confianza)**.
+  La segunda opción muestra la clase ganadora de cada vela con scores
+  disponibles, incluyendo FLAT y direcciones con confianza insuficiente.
+  Las casillas LONG, SHORT y FLAT permiten ocultar cada clase; los empates
+  se muestran como FLAT, igual que en el algoritmo.
+  **Umbral visual (%)** comienza con el valor registrado en la ejecución
+  seleccionada, por ejemplo 55 %. En el modo filtrado se dibujan LONG y
+  SHORT cuando ganan y alcanzan ese umbral, incluyendo la igualdad.
+  Una línea en el panel de scores señala el umbral visual.
+  Estos controles cambian únicamente el gráfico y las columnas de análisis
+  visual: no reentrenan, no ejecutan backtests ni modifican operaciones,
+  métricas, predicciones archivadas o criterios de riesgo.
+  El tooltip de cada predicción muestra los scores LONG, SHORT y FLAT,
+  la ganadora sin filtro, la decisión con el umbral visual, la decisión
+  archivada y el estado histórico de ejecución. Una predicción revelada
+  al bajar el umbral puede conservar `low_confidence` como estado histórico.
+  El detalle de la vela y la tabla de features permiten comparar las
+  decisiones visuales con las archivadas. Los modelos antiguos de dos
+  clasificadores independientes conservan sus controles originales y no
+  se les atribuye una tercera clase FLAT.
+  En los **targets retrospectivos** de las variantes con etiquetas de
+  P&L, el tooltip muestra la regla de selección, el umbral de etiquetado,
+  el P&L neto hipotético, entrada, salida, motivo de salida y comisiones.
+  En MULTICLASS-2R se exige alcanzar 2R y P&L neto mayor que cero; si los
+  dos lados cumplen, se explica la selección por mayor P&L neto.
+  El P&L proviene de `label_events.parquet`, vinculado a la ejecución por
+  los identificadores de modelo/predicción, manifiesto, hashes, periodo,
+  dataset, timestamp UTC de disponibilidad y dirección.
+  Se muestran los costes **de etiquetado**, que pueden diferir del escenario
+  de slippage del backtest: las etiquetas actuales usan 2 ticks y 0,75 USD
+  por lado. Es una operación hipotética independiente de las entradas reales
+  del replay. Los umbrales de confianza original y visual se identifican
+  por separado; no intervienen en la selección del target.
+  Se incluyen las variables archivadas de esa misma vela (`macd_diff`,
+  `rsi_change`, `price_vs_ema9` y las demás features configuradas), con la
+  hora de cierre en NY. El rombo permanece en la apertura de la vela.
+  Si faltan o no se pueden verificar los eventos, el visor avisa y marca
+  el P&L como no disponible. No lo estima a partir de las operaciones del
+  backtest ni recalcula las etiquetas. Los targets de experimentos antiguos
+  sin ese P&L archivado muestran únicamente la información disponible.
+  La gráfica LightGBM incluye **EMA9 sobre el precio** y cruces confirmados
+  entre cierre y EMA9. Debajo del precio, delta estimado y scores se añaden
+  los paneles **MACD/Signal**, **RSI14/ΔRSI** y **distancia a EMA9**.
+  MACD usa EMA12 menos EMA26 y su línea Signal es una **SMA9 del MACD**.
+  Su histograma corresponde a `macd_diff = MACD - Signal`; los marcadores
+  señalan cruces alcistas y bajistas. El RSI usa Wilder de 14 periodos;
+  `rsi_change` es la diferencia respecto al RSI de la vela anterior y se
+  representa en el eje derecho. Los niveles 30/50/70 son referencias
+  visuales, sin introducir reglas de entrada. La distancia se representa
+  como porcentaje y su tooltip conserva el valor de la feature:
+  `price_vs_ema9 = (close - EMA9) / close`.
+  **Alineación de indicadores** permite dibujar sobre la **Vela del target**
+  (predeterminado) o sobre su **Cierre (confirmación)**. En el primer caso,
+  el valor se coloca en la apertura solo para comparar velas; el tooltip
+  identifica el intervalo y confirma que el dato se conoce al cierre.
+  Las predicciones y ejecuciones conservan sus timestamps originales.
+  Todos los paneles comparten el eje temporal y el zoom. La leyenda permite
+  ocultar líneas y cruces. Los tooltips de targets y la tabla también
+  muestran MACD, Signal, RSI14 y EMA9 junto a las variables del modelo.
+  Los indicadores se reconstruyen con las funciones existentes sobre todo
+  el histórico archivado, incluido el calentamiento y los segmentos por
+  contrato o interrupción, antes de recortar la sesión o una operación.
+  Se verifica su concordancia con las tres features archivadas. Si faltan
+  datos o hay discrepancias, el visor avisa y conserva el gráfico anterior.
+  No se reentrenan modelos, recalculan etiquetas ni ejecutan backtests.
+  Al pasar el ratón sobre una **vela del precio**, el tooltip añade los
+  valores de todas las variables configuradas en el experimento y su hora
+  de disponibilidad al cierre, con el mismo formato que en los targets.
+  La vela permanece en su timestamp de apertura. La variante terminada
+  en `BALANCED-CONTEXT` muestra cinco variables, incluyendo `macd_atr` y
+  `rsi14`. Si una variable no está disponible, aparece explícitamente como
+  tal; no se sustituye por cero. Las vistas de estrategias sin variables
+  ML conservan su tooltip de precios habitual.
   Traslada un snapshot con la opción de ruta alternativa en la vista.
   Para [MES-VAR-001](mes_var_001.md), alterna **Operaciones** y **Setups
   descartados** para ver las velas de rechazo y confirmación, niveles

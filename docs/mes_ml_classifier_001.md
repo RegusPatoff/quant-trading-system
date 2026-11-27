@@ -294,3 +294,160 @@ operaciones adicionales por separado.
 ```powershell
 conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_ml_classifier backtest --multiclass-2r-multi-entry --model-id $modelId --timeframe 5 --ticks 2 1 0
 ```
+
+#### Comparación de clases balanceadas con reentradas
+
+`MES-ML-CLASSIFIER-001-MULTICLASS-2R-MULTI-ENTRY-BALANCED` cambia únicamente
+`class_weight=None` por `class_weight="balanced"` en el ajuste de LightGBM.
+Reutiliza las variables y etiquetas archivadas del modelo original, tras
+verificar sus manifiestos y particiones. Los pesos se calculan solo con
+las etiquetas disponibles de entrenamiento: `N / (3 * count[class])`.
+No se duplican observaciones ni se incorporan variables nuevas.
+
+El umbral se fija en **0,55**, heredado de la referencia, sin volver a
+seleccionarlo. Se mantienen las tres variables, etiquetas 2R, parámetros
+del árbol, horario, stop, trailing stop, reentradas y costes existentes.
+Se ajusta con 2019–2022; se compara con la referencia congelada en 2023 y
+2024–2025, a 0, 1 y 2 ticks. **2026 permanece reservado**. Dado que los
+periodos de evaluación ya se han inspeccionado, esta comparación es
+exploratoria y no constituye una nueva validación ciega.
+
+Los scores ponderados no representan probabilidades de acierto calibradas.
+El balanceo puede reducir FLAT y aumentar falsos positivos; una mayor
+actividad no demuestra una ventaja económica. Véase la
+[API oficial de LightGBM 4.6.0](https://lightgbm.readthedocs.io/en/v4.6.0/pythonapi/lightgbm.LGBMClassifier.html).
+
+El comando exige los artefactos originales y los controles de reentradas
+ya registrados en el catálogo. Crea un modelo, predicciones y experimento
+separados; no modifica los archivos de referencia. Guarda los conteos,
+pesos, parámetros, umbral fijo y hashes de los archivos de origen. Los
+controles y la variante se comparan por sesión, admitiendo varias
+operaciones en ambos. No se presupone que coincidan sus primeras entradas.
+
+PowerShell o CMD, desde la raíz y con `MES_PARQUET_DIR` configurado:
+
+```text
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_ml_balanced --reference-model-id c7f944e43fad413fa814ca2e4adf3dec7c43aed61acfb04cef4095068ddbfb7e --ticks 0 1 2
+```
+
+Se puede indicar la ruta con `--dataset` y cambiar `--catalog` o `--output`
+si se conservan allí los artefactos originales. Los nuevos resultados
+aparecen en el dashboard al seleccionar el experimento terminado en
+`MULTI-ENTRY-BALANCED` y actualizar la vista. Es investigación local con
+el replay existente; no se ejecuta LEAN ni se habilita paper o real.
+
+Resultados de la comparación del 27 de noviembre de 2026, con umbral
+fijo 0,55. P&L neto en USD; comisiones de 0,75 USD por lado, un contrato,
+sin tasas adicionales de mercado ni modelado adicional del spread:
+
+| Periodo | Ticks | Operaciones original / balanceado | Neto original | Neto balanceado |
+| --- | ---: | ---: | ---: | ---: |
+| 2023 | 0 | 4 / 77 | 25,25 | 429,50 |
+| 2023 | 1 | 4 / 77 | 20,25 | 357,00 |
+| 2023 | 2 | 4 / 77 | 15,25 | 269,50 |
+| 2024–2025 | 0 | 29 / 152 | 800,25 | 403,25 |
+| 2024–2025 | 1 | 29 / 152 | 676,50 | 37,00 |
+| 2024–2025 | 2 | 29 / 151 | 549,00 | −159,00 |
+
+Con 2 ticks, el drawdown pasa de 118 a 407,50 USD en 2023 y de 214,50
+a 781,50 USD en 2024–2025. En este último periodo, el profit factor pasa
+de 1,90 a 0,96 y la exposición de 2.540 a 10.395 minutos. Son drawdowns
+calculados por el replay local, sin validar su equivalencia con LEAN.
+Se mantiene la misma posición máxima de un contrato; aumenta el tiempo
+expuesto, el número de ejecuciones y los costes acumulados.
+
+Antes del umbral, FLAT baja del 99,5 % al 39,6 % en las 16.288 velas de
+entrada evaluadas de 2023, y del 98,1 % al 38,0 % en las 32.325 de
+2024–2025. Aun así, las AUC direccionales sobre filas con etiqueta
+evaluable quedan aproximadamente en 0,51 fuera del entrenamiento.
+La menor abstención no demuestra una mejora suficiente de la información
+predictiva. La variante empeora los tres escenarios de costes de
+2024–2025; se conserva como experimento y no sustituye a la referencia.
+Tampoco se considera validado el modelo original por sus pocas operaciones.
+
+Modelo balanceado:
+`3f44529be36404c0a80318506d3a73d7d650cc6dc13669c4447834d48f8c9746`.
+Los informes detallados están en
+`artifacts/balanced_comparison/results.csv` y `verification.json`.
+Se verificaron los seis manifiestos, igualdad de variables y etiquetas,
+cambio exclusivo de pesos, umbral fijo, igualdad de reglas y costes,
+P&L y comisiones, ausencia de posiciones solapadas o nocturnas y exclusión
+de 2026. Las predicciones archivadas coinciden con las del modelo recargado.
+El slippage ya forma parte de los precios simulados; el neto resta las
+comisiones al resultado de esos precios y no vuelve a restar el importe
+informativo de slippage. Estos artefactos y el catálogo se excluyen de Git;
+deben copiarse por separado para reproducir el trabajo en otro ordenador.
+
+#### Variante balanceada con contexto MACD/ATR y RSI14
+
+`MES-ML-CLASSIFIER-001-MULTICLASS-2R-MULTI-ENTRY-BALANCED-CONTEXT`
+conserva las tres variables originales y añade `macd_atr = MACD / ATR14`
+y el nivel `rsi14` de Wilder. Su esquema tiene versión `2.0.0` y orden:
+`macd_diff`, `rsi_change`, `price_vs_ema9`, `macd_atr`, `rsi14`.
+El MACD y ATR se calculan con las funciones existentes; el RSI conserva
+la semilla y los reinicios por segmento originales. Se requiere ATR positivo.
+Las variables se calculan con el calentamiento completo antes de extraer
+las observaciones archivadas. Se comprueba la igualdad exacta de las tres
+variables originales y se rechazan valores nuevos ausentes o no finitos.
+
+El control es la variante balanceada de **tres variables**, con el mismo
+entrenamiento 2019–2022, etiquetas 2R y `class_weight="balanced"`.
+Se conserva el umbral fijo 0,55 sin volver a seleccionarlo. Se mantienen
+todos los parámetros de LightGBM, reglas de riesgo, horario, salidas,
+reentradas y costes. Las etiquetas y eventos se leen de los archivos
+verificados del control; no se vuelven a simular para entrenar.
+Las predicciones usan cinco variables; el replay de órdenes existente
+recibe las decisiones del modelo y conserva su política de ejecución.
+Los artefactos de variables y gráficos registran las cinco entradas.
+
+Las variables propuestas surgieron de inspeccionar la sesión 2024-01-02.
+Por ello, los resultados de 2024–2025 son **exploratorios y condicionados
+por esa selección**. Los periodos ya inspeccionados no constituyen una
+validación ciega nueva. **2026 permanece reservado**.
+
+Con el snapshot configurado en `MES_PARQUET_DIR`, desde PowerShell o CMD:
+
+```text
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_ml_balanced --context-features --reference-model-id 3f44529be36404c0a80318506d3a73d7d650cc6dc13669c4447834d48f8c9746 --ticks 0 1 2
+```
+
+La opción `--dataset` permite indicar la ruta del snapshot. Se requieren
+el modelo balanceado, sus predicciones y los seis controles de reentradas
+registrados en el catálogo. El comando registra otro experimento, modelo,
+predicciones y ejecuciones; conserva intacta la referencia. No instala
+dependencias ni conecta brókers. Es investigación local con el replay
+existente, sin ejecutar ni validar el comportamiento de LEAN.
+
+Resultados del 27 de noviembre de 2026, un contrato MES, comisiones de
+0,75 USD por lado y umbral 0,55. P&L neto en USD:
+
+| Periodo | Ticks | Operaciones 3 / 5 variables | Neto 3 variables | Neto 5 variables |
+| --- | ---: | ---: | ---: | ---: |
+| 2023 | 0 | 77 / 81 | 429,50 | −177,75 |
+| 2023 | 1 | 77 / 82 | 357,00 | −279,25 |
+| 2023 | 2 | 77 / 82 | 269,50 | −383,00 |
+| 2024–2025 | 0 | 152 / 122 | 403,25 | 698,25 |
+| 2024–2025 | 1 | 152 / 124 | 37,00 | 362,75 |
+| 2024–2025 | 2 | 151 / 124 | −159,00 | −297,25 |
+
+A 2 ticks, el drawdown de cinco variables es 505,75 USD en 2023 y
+754 USD en 2024–2025, frente a 407,50 y 781,50 USD del control.
+Su profit factor es 0,82 y 0,91, respectivamente. Las AUC direccionales
+mejoran durante el entrenamiento (aproximadamente 0,74–0,75), pero en
+2024–2025 siguen alrededor de 0,51. Los intervalos exploratorios de
+expectativa incluyen cero en los seis escenarios. No se observa una
+mejora robusta que justifique sustituir el modelo de referencia.
+
+En la sesión 2024-01-02, el modelo de contexto no supera el umbral para
+ninguna dirección: máximo LONG 40,04 %, máximo SHORT 52,07 %. No ejecuta
+operaciones con ninguno de los tres costes. Evita el SHORT perdedor del
+control, pero tampoco identifica con confianza sus targets favorables.
+
+Modelo:
+`a2a117103fc2b6b9b7a5bf16af69e6a7f1e15ff91944fabc1dc9f8b5960f6b39`.
+El informe está en `artifacts/context_comparison/results.csv` y
+`verification.json`. Se comprobaron los seis manifiestos, igualdad de
+etiquetas y variables originales, parámetros y pesos idénticos, umbral
+fijo, igualdad de costes y reglas de ejecución, conciliación de P&L,
+ausencia de solapamientos y posiciones nocturnas, y exclusión de 2026.
+Las predicciones guardadas coinciden con la inferencia del modelo recargado.

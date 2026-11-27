@@ -246,13 +246,17 @@ def model_info(model_dir, timeframe):
     multiclass = info["experiment"] == ml.MULTICLASS_2R
     model_files = (multi.MODEL_FILE,) if multiclass else tuple(ml.MODEL_FILES.values())
     verify_bundle(model_dir, "training", (*DATA_FILES, *model_files, "training.json"))
-    schemas = {ml.FEATURE_VERSION: ml.FEATURE_COLUMNS, ml.COMBINED_FEATURE_VERSION: ml.COMBINED_FEATURE_COLUMNS}
+    schemas = {ml.FEATURE_VERSION: ml.FEATURE_COLUMNS, ml.COMBINED_FEATURE_VERSION: ml.COMBINED_FEATURE_COLUMNS,
+               multi.CONTEXT_FEATURE_VERSION: multi.CONTEXT_FEATURE_COLUMNS}
+    context_features = (multiclass and info.get("comparison_variant") == multi.CONTEXT_STRATEGY
+                        and info["feature_version"] == multi.CONTEXT_FEATURE_VERSION)
     if (info["model_id"] != model_dir.name or info["timeframe"] != timeframe
             or info["features"] != schemas.get(info["feature_version"])
             or info["training"]["end_ny_exclusive"] != PARTITIONS["training"][1]):
         raise ValueError("El modelo archivado no corresponde a la configuración solicitada")
     if info["experiment"] in ml.PNL_LABEL_SCHEMAS and (
-        info["label_rules"] != ml.PNL_LABEL_SCHEMAS[info["experiment"]] or info["features"] != ml.FEATURE_COLUMNS
+        info["label_rules"] != ml.PNL_LABEL_SCHEMAS[info["experiment"]]
+        or info["features"] != (multi.CONTEXT_FEATURE_COLUMNS if context_features else ml.FEATURE_COLUMNS)
     ):
         raise ValueError("El modelo archivado no corresponde al esquema de etiquetas por P&L neto")
     if multiclass and (info["class_order"] != multi.CLASSES
@@ -342,6 +346,14 @@ def experiment_id(catalog, name, related=None):
         return catalog.create(name, "LightGBM multicategoría 2R con reentradas", "Futuros CME",
                               "Evaluar las entradas adicionales de un modelo congelado con una posición a la vez.",
                               instrument="MES", tags=("MES", "ML", "LightGBM"), related_id=related)
+    if name == multi.BALANCED_STRATEGY:
+        return catalog.create(name, "LightGBM multicategoría 2R con reentradas y clases balanceadas", "Futuros CME",
+                              "Comparar class_weight=balanced con el modelo original al mismo umbral fijo de 0.55.",
+                              instrument="MES", tags=("MES", "ML", "LightGBM"), related_id=related)
+    if name == multi.CONTEXT_STRATEGY:
+        return catalog.create(name, "LightGBM 2R balanceado con MACD/ATR y RSI14", "Futuros CME",
+                              "Evaluar dos variables de contexto frente al modelo balanceado de tres variables, al umbral fijo 0.55.",
+                              instrument="MES", tags=("MES", "ML", "LightGBM"), related_id=related)
     return catalog.create(name, "Clasificadores LightGBM LONG y SHORT independientes", "Futuros CME", HYPOTHESIS,
                           instrument="MES", tags=("MES", "ML", "LightGBM"), related_id=related)
 
@@ -388,13 +400,18 @@ def archived_predictions(output, model_dir, controls):
 
 
 def backtest(catalog, output, dataset, prepared, metadata, phase, model_dir, prediction_dir,
-             reports, timeframe, ticks, max_entries, context, *, controls=None, combined_feature=False, pnl_strategy=None):
+             reports, timeframe, ticks, max_entries, context, *, controls=None, combined_feature=False, pnl_strategy=None,
+             balanced_reference=False):
     start, end = (pd.Timestamp(day).date() for day in PARTITIONS[phase])
     archived = pd.read_parquet(prediction_dir / "predictions.parquet")
     multiclass = pnl_strategy == ml.MULTICLASS_2R
+    info = model_info(model_dir, timeframe) if multiclass else None
+    context_features = multiclass and info.get("comparison_variant") == multi.CONTEXT_STRATEGY
     unlimited_entries = max_entries is None
     if unlimited_entries and (not multiclass or controls is None):
         raise ValueError("La variante sin límite requiere el control multicategoría archivado")
+    if balanced_reference and not unlimited_entries:
+        raise ValueError("La comparación balanceada requiere reentradas y controles archivados")
     operative_columns = ["session", "bar_open_utc", "close", "atr", *ml.FEATURE_COLUMNS, *ml.DECISION_FIELDS]
     if multiclass:
         operative_columns.append("confidence_rejected")
@@ -415,6 +432,12 @@ def backtest(catalog, output, dataset, prepared, metadata, phase, model_dir, pre
         strategy = pnl_strategy
     if unlimited_entries:
         strategy = ml.MULTICLASS_2R_MULTI_ENTRY
+    if balanced_reference:
+        strategy = multi.CONTEXT_STRATEGY if context_features else multi.BALANCED_STRATEGY
+    if context_features:
+        if not balanced_reference:
+            raise ValueError("La variante de contexto requiere su control balanceado archivado")
+        feature_columns, feature_version = multi.CONTEXT_FEATURE_COLUMNS, multi.CONTEXT_FEATURE_VERSION
     if controls:
         reference_experiment = controls[ticks[0]]["experiment_id"]
     else:
@@ -464,8 +487,14 @@ def backtest(catalog, output, dataset, prepared, metadata, phase, model_dir, pre
         if trailing_stop:
             config["rules"]["trailing_stop"] = ml.TRAILING_STOP_RULES
         if multiclass:
-            info = load_json(model_dir / "training.json")
             config["rules"]["confidence_threshold"] = info["confidence_selection"]["threshold"]
+        if balanced_reference:
+            if info.get("comparison_variant") not in (multi.BALANCED_STRATEGY, multi.CONTEXT_STRATEGY):
+                raise ValueError("Se requiere un modelo archivado de la comparación balanceada")
+            config["model_comparison"] = {"class_weight": "balanced", "threshold_retuned": False,
+                                          "reference_model_id": control["config"]["model_id"]}
+        if context_features:
+            config["rules"]["context_feature_rules"] = multi.CONTEXT_FEATURE_RULES
         if unlimited_entries:
             config["rules"]["max_concurrent_positions"] = 1
         path = output / "runs" / strategy / digest(config)
@@ -492,13 +521,15 @@ def backtest(catalog, output, dataset, prepared, metadata, phase, model_dir, pre
             if multiclass:
                 arm = "multiclass_2r"
                 metrics["confidence_selection"] = info["confidence_selection"]
-            if unlimited_entries:
+            if unlimited_entries and not balanced_reference:
                 arm = "multiclass_2r_multi_entry"
                 metrics["additional_entries"] = shared.summarize_additional_entries(control, trades)
+            if balanced_reference:
+                arm = "multiclass_2r_multi_entry_context" if context_features else "multiclass_2r_multi_entry_balanced"
             paired, metrics["paired_comparison"] = fvab_diagnostics.compare(
                 control, trades, prepared.sessions, equity, arm,
                 allow_multiple_trades=max_entries != 1,
-                allow_multiple_control_trades=bool(controls) and max_entries not in (None, 1),
+                allow_multiple_control_trades=balanced_reference or (bool(controls) and max_entries not in (None, 1)),
             )
             metrics["control_metrics"] = {key: control["metrics"][key] for key in (
                 "net_profit_usd", "profit_factor", "max_drawdown_usd", "trades", "win_rate", "expectancy_usd",
@@ -587,6 +618,8 @@ def main():
     else:
         model_dir = output / "models" / args.model_id
     info = model_info(model_dir, args.timeframe)
+    if info.get("comparison_variant") in (multi.BALANCED_STRATEGY, multi.CONTEXT_STRATEGY):
+        parser.error("Usa run_mes_ml_balanced para conservar el control y el umbral fijo de la comparación")
     combined_feature = info["features"] == ml.COMBINED_FEATURE_COLUMNS
     pnl_strategy = info["experiment"] if info["experiment"] in ml.PNL_LABEL_SCHEMAS else None
     if ((args.combined_feature and not combined_feature)

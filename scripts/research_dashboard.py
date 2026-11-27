@@ -14,8 +14,8 @@ import streamlit as st
 
 from quant_trading.research.catalog import Catalog, DECISIONS
 from quant_trading.research.dashboard_data import (
-    NY, candle_session, candle_window, comparison_differences, integrity_messages, missing_candles,
-    read_macd_indicator, read_run_events, read_table, regular_session_bounds, trade_statistics,
+    NY, candle_session, candle_window, comparison_differences, integrity_messages, missing_candles, ml_indicator_values,
+    read_macd_indicator, read_ml_label_events, read_run_events, read_table, regular_session_bounds, trade_statistics,
     validate_candle_identity,
 )
 from quant_trading.research.fvab_audit import DEFAULT_ROOT, aggregate
@@ -49,8 +49,11 @@ ML_NET_PNL_FULL_SESSION = f"{ML_NET_PNL}-FULL-SESSION"
 ML_NET_PNL_TRAILING_STOP = f"{ML_NET_PNL_FULL_SESSION}-TRAILING-STOP"
 ML_MULTICLASS_2R = "MES-ML-CLASSIFIER-001-MULTICLASS-2R"
 ML_MULTICLASS_2R_MULTI_ENTRY = f"{ML_MULTICLASS_2R}-MULTI-ENTRY"
+ML_MULTICLASS_2R_BALANCED = f"{ML_MULTICLASS_2R_MULTI_ENTRY}-BALANCED"
+ML_MULTICLASS_2R_CONTEXT = f"{ML_MULTICLASS_2R_BALANCED}-CONTEXT"
 ML_EXPERIMENTS = {ML_CLASSIFIER, ML_COMBINED, ML_COMBINED_FEATURE, ML_NET_PNL, ML_NET_PNL_FULL_SESSION,
-                  ML_NET_PNL_TRAILING_STOP, ML_MULTICLASS_2R, ML_MULTICLASS_2R_MULTI_ENTRY}
+                  ML_NET_PNL_TRAILING_STOP, ML_MULTICLASS_2R, ML_MULTICLASS_2R_MULTI_ENTRY, ML_MULTICLASS_2R_BALANCED,
+                  ML_MULTICLASS_2R_CONTEXT}
 VAR_EXPERIMENTS = {VAR, VAR_LEVEL_STOP, *(spec.name for spec in VAR_ABLATIONS.values())}
 MACD_VALUE_EXPERIMENTS = {
     MACD_VALUE, MACD_VALUE_AUDIT, MACD_VALUE_BREAKOUT, MACD_BREAKOUT_MOMENTUM,
@@ -454,6 +457,8 @@ def ml_summary(run):
         ML_NET_PNL_TRAILING_STOP: ("NET-PNL de sesión ampliada", "NET-PNL con trailing stop"),
         ML_MULTICLASS_2R: ("Dos clasificadores con trailing stop", "Clasificador único con objetivo 2R"),
         ML_MULTICLASS_2R_MULTI_ENTRY: ("MULTICLASS-2R con una entrada por sesión", "MULTICLASS-2R con reentradas"),
+        ML_MULTICLASS_2R_BALANCED: ("MULTICLASS-2R con reentradas original", "Reentradas con clases balanceadas"),
+        ML_MULTICLASS_2R_CONTEXT: ("Balanceado con 3 variables", "Balanceado con MACD/ATR y RSI14 (5 variables)"),
     }.get(experiment, ("MACD-BASE", "LightGBM"))
     st.subheader(f"Resultados de trading frente a {control}")
     keys = ("net_profit_usd", "profit_factor", "max_drawdown_usd", "trades", "win_rate", "expectancy_usd")
@@ -754,16 +759,30 @@ def statistics(run):
     st.dataframe(streaks, width="stretch", hide_index=True)
 
 
-def minute_candle_figure(bars, *, macd_panel=False, price_minutes=1):
+def ml_feature_details(row, features):
+    details = []
+    for name in features:
+        value = getattr(row, name, None)
+        details.append(f"{name}: {value:.8g}" if pd.notna(value) else f"{name}: no disponible")
+    return details
+
+
+def minute_candle_figure(bars, *, macd_panel=False, price_minutes=1, ml_panels=False, feature_columns=None):
     """Draw OHLC with a body and wick sized to the displayed price timeframe."""
     heights = [.59, .16, .25] if macd_panel else [.76, .24]
-    figure = make_subplots(rows=len(heights), cols=1, shared_xaxes=True, row_heights=heights, vertical_spacing=.045)
+    specs = None
+    if ml_panels:
+        heights = [.36, .08, .13, .17, .14, .12]
+        specs = [[{}], [{}], [{}], [{}], [{"secondary_y": True}], [{}]]
+    figure = make_subplots(rows=len(heights), cols=1, shared_xaxes=True, row_heights=heights, specs=specs,
+                           vertical_spacing=.025 if ml_panels else .045)
     times = ny_axis(bars["bar_start_utc"])
-    candles = bars[["open", "high", "low", "close"]].itertuples(index=False, name=None)
+    candles = bars.itertuples(index=False)
     by_direction = {True: ([], [], [], []), False: ([], [], [], [])}
     hover_x, hover_y, hover_text = [], [], []
     half_width = pd.Timedelta(seconds=18 * price_minutes)
-    for stamp, (opening, high, low, close) in zip(times, candles, strict=True):
+    for stamp, row in zip(times, candles, strict=True):
+        opening, high, low, close = row.open, row.high, row.low, row.close
         wick_x, wick_y, body_x, body_y = by_direction[close >= opening]
         center = stamp.isoformat()
         wick_x.extend((center, center, None))
@@ -773,7 +792,12 @@ def minute_candle_figure(bars, *, macd_panel=False, price_minutes=1):
         body_y.extend((opening, opening, close, close, opening, None))
         hover_x.append(center)
         hover_y.append((opening + close) / 2)
-        hover_text.append(f"Apertura {opening:.2f}<br>Máximo {high:.2f}<br>Mínimo {low:.2f}<br>Cierre {close:.2f}")
+        text = f"Apertura {opening:.2f}<br>Máximo {high:.2f}<br>Mínimo {low:.2f}<br>Cierre {close:.2f}"
+        if feature_columns:
+            available = getattr(row, "available_utc", None)
+            confirmed = f" · {available.tz_convert(NY):%H:%M} NY" if pd.notna(available) else ""
+            text += f"<br>Variables al cierre de esta vela{confirmed}<br>" + "<br>".join(ml_feature_details(row, feature_columns))
+        hover_text.append(text)
     for direction, color in ((True, GREEN), (False, RED)):
         wick_x, wick_y, body_x, body_y = by_direction[direction]
         figure.add_scatter(x=wick_x, y=wick_y, mode="lines", line=dict(color=color, width=1),
@@ -942,40 +966,172 @@ def full_session_view(run, trades, *, is_macd):
             st.dataframe(discarded, hide_index=True, width="stretch")
 
 
-def ml_prediction_layers(figure, data, signals, shown):
+def ml_visual_predictions(data, threshold):
+    """Derive display decisions from scores without changing archived decisions."""
+    if not 0 <= threshold <= 1:
+        raise ValueError("El umbral visual debe estar entre 0 y 1")
+    columns = ["score_short", "score_flat", "score_long"]
+    visual = data.dropna(subset=columns).copy()
+    scores = visual[columns]
+    confidence = scores.max(axis=1)
+    tied = scores.eq(confidence, axis=0).sum(axis=1).gt(1)
+    winner = scores.idxmax(axis=1).map({"score_short": "SHORT", "score_flat": "FLAT", "score_long": "LONG"})
+    winner = winner.mask(tied, "FLAT")
+    visual["visual_winner"] = winner
+    visual["visual_tied"] = tied
+    visual["visual_confidence"] = confidence
+    visual["visual_decision"] = winner.mask(winner.ne("FLAT") & confidence.lt(threshold), "LOW_CONFIDENCE")
+    return visual
+
+
+def ml_target_details(row, side, events, rules, features, visual_threshold):
+    """Explain an archived label using its own hypothetical outcome and costs."""
+    label_rules = rules.get("label_rules", {})
+    criterion = label_rules.get("positive")
+    strict_2r = criterion == "target_touch at 2R and net_usd > 0"
+    details = ["Etiqueta retrospectiva; operación hipotética independiente"]
+    if strict_2r:
+        details += ["Criterio: alcanzar el take-profit de 2R y P&L neto positivo",
+                    "Umbral de etiqueta: 2R y P&L neto &gt; 0 USD"]
+    elif criterion == "net_usd > 0":
+        details += ["Criterio: operación hipotética rentable", "Umbral de etiqueta: P&L neto &gt; 0 USD"]
+    else:
+        details.append("Criterio: etiqueta retrospectiva archivada; regla detallada no disponible en esta ejecución")
+    event = events.get((row.available_utc, side))
+    if event is not None and pd.notna(event.get("net_usd")):
+        details.append(f"P&L hipotético neto: {event['net_usd']:+.2f} USD")
+        if pd.notna(event.get("fees_usd")):
+            details.append(f"Comisiones de la etiqueta: {event['fees_usd']:.2f} USD")
+        for field, title in (("entry", "Entrada hipotética"), ("exit", "Salida hipotética")):
+            if pd.notna(event.get(field)):
+                details.append(f"{title}: {event[field]:.2f}")
+        details.append(f"Motivo de salida: {event.get('reason', 'No disponible')}")
+        opposite = events.get((row.available_utc, -side))
+        if (strict_2r and opposite is not None and opposite.get("reason") == "target_touch"
+                and pd.notna(opposite.get("net_usd")) and opposite["net_usd"] > 0):
+            details.append(f"Ambas direcciones alcanzan 2R; elegida por mayor P&L neto "
+                           f"(opuesta: {opposite['net_usd']:+.2f} USD)")
+    else:
+        details.append("P&L hipotético: no disponible en los eventos archivados")
+    if "slippage_ticks" in label_rules and "commission_per_side" in label_rules:
+        details.append(f"Costes de etiquetado: {label_rules['slippage_ticks']} ticks y "
+                       f"{label_rules['commission_per_side']:.2f} USD por lado")
+    if "confidence_threshold" in rules:
+        details.append(f"Umbral de confianza de la ejecución: {rules['confidence_threshold']:.1%} (no etiqueta targets)")
+    if visual_threshold is not None:
+        details.append(f"Umbral de confianza visual: {visual_threshold:.1%} (no etiqueta targets)")
+    details.append(f"Variables de esta vela al cierre: {row.available_utc.tz_convert(NY):%H:%M} NY")
+    details.extend(ml_feature_details(row, features))
+    for name, title in (("macd", "MACD"), ("signal", "Signal SMA9"), ("rsi14", "RSI14 Wilder"), ("ema9", "EMA9 del precio")):
+        value = getattr(row, name, None)
+        if name not in features and pd.notna(value):
+            details.append(f"{title}: {value:.8g}")
+    return "<br>".join(details)
+
+
+def ml_prediction_layers(figure, data, signals, shown, *, threshold=None, show_all=False,
+                         label_events=None, rules=None, features=None):
     reasons = signals.drop_duplicates("signal_utc").set_index("signal_utc")["status"]
-    for name, side, color, marker in (("long", 1, GREEN, "circle-open"), ("short", -1, RED, "square-open")):
+    events = {} if label_events is None else label_events.set_index(["available_utc", "direction"]).to_dict("index")
+    features = features if features is not None else [name for name in ("macd_diff", "rsi_change", "price_vs_ema9") if name in data]
+    multiclass = "score_flat" in data
+    if multiclass:
+        if threshold is None:
+            raise ValueError("Indica el umbral de confianza de la ejecución")
+        visual = ml_visual_predictions(data, threshold)
+    else:
+        visual = data
+    classes = [("long", 1, GREEN, "circle-open"), ("short", -1, RED, "square-open")]
+    if multiclass and show_all:
+        classes.append(("flat", 0, "#788392", "x"))
+    for name, side, color, marker in classes:
         direction = name.upper()
-        if shown[f"target_{name}"]:
+        if shown.get(f"target_{name}", False):
             column = f"target_{name}"
             historical = data.loc[data[column].eq(1) if column in data else data.target.eq(side)]
             if not historical.empty:
+                hover = [(str(row.available_utc), ml_target_details(row, side, events, rules or {}, features, threshold))
+                         for row in historical.itertuples()]
                 figure.add_scatter(x=ny_axis(historical.bar_open_utc), y=historical.close.tolist(),
                                    name=f"Target {direction} retrospectivo", mode="markers",
                                    marker=dict(color=color, size=11, symbol="diamond-open"),
-                                   customdata=historical.available_utc.astype(str).tolist(),
+                                   customdata=hover,
                                    hovertemplate=f"Target {direction} retrospectivo" + "<br>%{x|%H:%M} NY"
-                                                 "<br>Etiqueta de análisis histórico<extra></extra>", row=1, col=1)
-        if shown[f"prediction_{name}"]:
-            positive = data.loc[data[f"pred_{name}"].eq(1)]
+                                                 "<br>%{customdata[1]}<extra></extra>", row=1, col=1)
+        if shown.get(f"prediction_{name}", name == "flat"):
+            if multiclass:
+                decision = "visual_winner" if show_all else "visual_decision"
+                positive = visual.loc[visual[decision].eq(direction)]
+            else:
+                positive = visual.loc[visual[f"pred_{name}"].eq(1)]
             if not positive.empty:
-                hover = list(zip(positive.available_utc.astype(str).tolist(),
-                                 positive[f"score_{name}"].tolist(),
-                                 positive.available_utc.map(reasons).fillna("Fuera de ventana de entrada").tolist(),
-                                 strict=True))
+                hover = []
+                for row in positive.itertuples():
+                    winner = row.visual_winner + (" (empate)" if row.visual_tied else "") if multiclass else "Modelos independientes"
+                    archived_decision = getattr(row, "decision", direction)
+                    visual_decision = row.visual_decision if multiclass else archived_decision
+                    hover.append((str(row.available_utc), row.score_long, row.score_short,
+                                  row.score_flat if multiclass else None, winner,
+                                  visual_decision, archived_decision,
+                                  reasons.get(row.available_utc, "Fuera de ventana de entrada")))
+                details = "<br>Score LONG %{customdata[1]:.3f}<br>Score SHORT %{customdata[2]:.3f}"
+                if multiclass:
+                    details += "<br>Score FLAT %{customdata[3]:.3f}<br>Ganadora: %{customdata[4]}"
+                    details += "<br>Con umbral visual: %{customdata[5]}"
                 figure.add_scatter(x=ny_axis(positive.available_utc), y=positive.close.tolist(),
                                    name=f"Predicción {direction}", mode="markers",
                                    marker=dict(color=color, size=10, symbol=marker), customdata=hover,
-                                   hovertemplate=f"Predicción {direction} · confirmada" + " %{x|%H:%M} NY"
-                                                 "<br>Score %{customdata[1]:.3f}<br>%{customdata[2]}<extra></extra>",
+                                   hovertemplate=f"Predicción {direction}" + " %{x|%H:%M} NY" + details
+                                                 + "<br>Decisión archivada: %{customdata[6]}"
+                                                 "<br>Estado histórico: %{customdata[7]}<extra></extra>",
                                    row=1, col=1)
-            figure.add_scatter(x=ny_axis(data.available_utc), y=data[f"score_{name}"].tolist(),
-                               name=f"Score {direction}", mode="lines", line=dict(color=color, shape="hv"),
-                               row=3, col=1)
+            if name != "flat":
+                figure.add_scatter(x=ny_axis(data.available_utc), y=data[f"score_{name}"].tolist(),
+                                   name=f"Score {direction}", mode="lines", line=dict(color=color, shape="hv"),
+                                   row=3, col=1)
     if "score_flat" in data:
         figure.add_scatter(x=ny_axis(data.available_utc), y=data.score_flat.tolist(), name="Score FLAT",
                            mode="lines", line=dict(color="#788392", shape="hv"), row=3, col=1)
+        figure.add_hline(y=threshold, line_dash="dot", line_color=BLUE,
+                         annotation_text=f"Umbral visual {threshold:.1%}", row=3, col=1)
     figure.update_yaxes(title_text="Score" if "score_flat" in data else "Score ponderado", range=[0, 1], row=3, col=1)
+
+
+def add_ml_indicator_panels(figure, data, minutes, *, native):
+    """Display the strategy's indicators and archived features on synchronized axes."""
+    timestamp = "bar_open_utc" if native else "available_utc"
+    x = ny_axis(data[timestamp])
+    opens = data.bar_open_utc.dt.tz_convert(NY).dt.strftime("%H:%M")
+    closes = data.available_utc.dt.tz_convert(NY).dt.strftime("%H:%M")
+    intervals = (opens + "–" + closes).tolist()
+    hover = "Vela %{customdata} NY · valor al cierre<br>"
+    figure.add_scatter(x=x, y=data.ema9, name="EMA9 del precio", mode="lines", line=dict(color="#a57619", shape="hv"),
+                       customdata=intervals, hovertemplate=hover + "EMA9 %{y:.4f}<extra></extra>", row=1, col=1)
+    for side, title, color, symbol in ((1, "Precio cruza sobre EMA9", GREEN, "triangle-up-open"),
+                                       (-1, "Precio cruza bajo EMA9", RED, "triangle-down-open")):
+        crosses = data.loc[data.ema9_cross.eq(side)]
+        figure.add_scatter(x=ny_axis(crosses[timestamp]), y=crosses.close, name=title, mode="markers",
+                           marker=dict(color=color, size=9, symbol=symbol),
+                           customdata=(opens.loc[crosses.index] + "–" + closes.loc[crosses.index]).tolist(),
+                           hovertemplate=hover + title + " · confirmado al cierre<extra></extra>", row=1, col=1)
+    add_macd_panel(figure, data, minutes, native=native, row=4, histogram_label="macd_diff · MACD − Signal")
+    figure.add_scatter(x=x, y=data.rsi14, name="RSI14 Wilder", mode="lines", line=dict(color=BLUE, shape="hv"),
+                       customdata=intervals, hovertemplate=hover + "RSI14 %{y:.4f}<extra></extra>",
+                       row=5, col=1, secondary_y=False)
+    figure.add_bar(x=x, y=data.rsi_change, name="rsi_change · ΔRSI", opacity=.35,
+                   marker_color=[GREEN if value > 0 else RED for value in data.rsi_change],
+                   customdata=intervals, hovertemplate=hover + "rsi_change %{y:+.6f} puntos RSI<extra></extra>",
+                   row=5, col=1, secondary_y=True)
+    for level in (30, 50, 70):
+        figure.add_hline(y=level, line_dash="dot", line_color="#94a3b8", row=5, col=1, secondary_y=False)
+    figure.update_yaxes(title_text="RSI14", range=[0, 100], row=5, col=1, secondary_y=False)
+    figure.update_yaxes(title_text="ΔRSI", zeroline=True, row=5, col=1, secondary_y=True)
+    figure.add_scatter(x=x, y=data.price_vs_ema9, name="price_vs_ema9", mode="lines", line=dict(color="#8f63c8", shape="hv"),
+                       customdata=intervals, hovertemplate=hover + "(close − EMA9) / close = %{y:.8f} (%{y:.4%})<extra></extra>",
+                       row=6, col=1)
+    figure.add_hline(y=0, line_dash="dot", line_color="#64748b", row=6, col=1)
+    figure.update_yaxes(title_text="Distancia EMA9", tickformat=".2%", row=6, col=1)
+    figure.update_xaxes(showspikes=True, spikemode="across", spikesnap="cursor")
 
 
 def ml_candle_view(run):
@@ -986,6 +1142,12 @@ def ml_candle_view(run):
         features.append("combined_indicator")
     minutes = rules["execution_minutes"]
     candles = read_macd_indicator(run)
+    indicators_ready = False
+    try:
+        candles = ml_indicator_values(candles)
+        indicators_ready = True
+    except ValueError as error:
+        st.warning(f"Indicadores no disponibles: {error}. Se conserva el gráfico con los datos archivados.")
     candles = candles.loc[candles.session.between(config["start_ny"][:10], config["end_ny_exclusive"][:10], inclusive="left")]
     if candles.empty:
         st.info("La ejecución carece de velas en el periodo.")
@@ -1015,6 +1177,24 @@ def ml_candle_view(run):
         return
     signals = read_table(run, "signals.csv", ("signal_utc",))
     signals = signals.loc[signals.signal_utc.isin(data.available_utc)]
+    threshold, show_all = None, False
+    if "score_flat" in data:
+        original_threshold = float(rules["confidence_threshold"])
+        filter_area, threshold_area = st.columns(2)
+        prediction_mode = filter_area.selectbox(
+            "Predicciones a mostrar", ("Con filtro de confianza", "Todas (sin filtro de confianza)"),
+            key=f"ml_prediction_mode_{run['id']}",
+            help="Todas incluye LONG, SHORT y FLAT como clase ganadora, también por debajo del umbral.",
+        )
+        show_all = prediction_mode == "Todas (sin filtro de confianza)"
+        threshold = threshold_area.number_input(
+            "Umbral visual (%)", min_value=0., max_value=100., value=original_threshold * 100,
+            step=1., format="%.1f", key=f"ml_visual_threshold_{run['id']}",
+            help="Valor inicial: el umbral de esta ejecución. Afecta únicamente a la visualización.",
+        ) / 100
+        st.caption(f"Umbral de la ejecución: {original_threshold:.1%}. El umbral visual no recalcula operaciones ni métricas. "
+                   + ("Se muestran todas las clases ganadoras, sin aplicar el filtro de confianza." if show_all else
+                      "Se muestran LONG y SHORT cuando ganan y alcanzan el umbral visual."))
     target_area, model_area, trades_area = st.columns(3)
     controls = {}
     for area, widgets in (
@@ -1025,9 +1205,27 @@ def ml_candle_view(run):
     ):
         for key, label, default in widgets:
             controls[key] = area.checkbox(label, value=default, key=f"ml_show_{key}")
+    if show_all:
+        controls["prediction_flat"] = model_area.checkbox("Predicciones FLAT", value=True, key="ml_show_prediction_flat")
+    native_indicators = True
+    if indicators_ready:
+        alignment = st.radio("Alineación de indicadores", ("Vela del target", "Cierre (confirmación)"), horizontal=True,
+                             key=f"ml_indicator_alignment_{run['id']}",
+                             help="Vela del target coloca el valor en la apertura de su vela; se conoce al cierre indicado en el tooltip.")
+        native_indicators = alignment == "Vela del target"
+    label_events = None
+    if (controls["target_long"] or controls["target_short"]) and rules.get("label_rules", {}).get("method") == "independent_hypothetical_entries":
+        try:
+            label_events = read_ml_label_events(run, data.available_utc.min(), data.available_utc.max())
+        except (OSError, ValueError, KeyError) as error:
+            st.warning(f"No se pudo verificar el P&L de las etiquetas: {error}. Los targets mostrarán los datos disponibles.")
     figure = minute_candle_figure(data.rename(columns={"bar_open_utc": "bar_start_utc"}),
-                                 macd_panel=True, price_minutes=minutes)
-    ml_prediction_layers(figure, data, signals, controls)
+                                 macd_panel=True, price_minutes=minutes, ml_panels=indicators_ready,
+                                 feature_columns=rules["feature_columns"])
+    if indicators_ready:
+        add_ml_indicator_panels(figure, data, minutes, native=native_indicators)
+    ml_prediction_layers(figure, data, signals, controls, threshold=threshold, show_all=show_all,
+                         label_events=label_events, rules=rules, features=rules["feature_columns"])
     sides = [side for side, name in ((1, "long"), (-1, "short")) if controls[f"entry_{name}"]]
     trade_fill_markers(figure, trades, directional=True, entry_sides=sides, exits=controls["exits"])
     for field, label, color in (("stop", "Stop-loss", RED), ("target", "Take-profit", GREEN)):
@@ -1039,8 +1237,13 @@ def ml_candle_view(run):
                 figure.add_scatter(x=ny_axis(times), y=[*levels, levels[-1]], name=label, legendgroup=field,
                                    showlegend=position == 0, mode="lines", line=dict(color=color, dash="dash", shape="hv"),
                                    row=1, col=1)
-    selection = show_candle_chart(figure, 830, selection_key=f"ml_chart_{run['id']}_{day}_{view}")
+    selection = show_candle_chart(figure, 1250 if indicators_ready else 830,
+                                 selection_key=f"ml_chart_{run['id']}_{day}_{view}_{native_indicators}")
     st.caption("Los targets se dibujan en la vela etiquetada. Las predicciones aparecen cuando el cierre las hace disponibles.")
+    if indicators_ready:
+        st.caption("MACD = EMA12 − EMA26; Signal = SMA9 del MACD; macd_diff = MACD − Signal. "
+                   "RSI14 Wilder y rsi_change = RSI actual − anterior. price_vs_ema9 = (cierre − EMA9) / cierre. "
+                   "Los cruces se confirman al cierre; los niveles RSI 30/50/70 son referencias visuales.")
     points = selection.selection.points if selection else []
     if points:
         point = points[-1]
@@ -1053,10 +1256,14 @@ def ml_candle_view(run):
             available = pd.Timestamp(custom[0] if isinstance(custom, list) else custom)
             row = data.loc[data.available_utc.eq(available)]
             targets = [column for column in ("target", "target_long", "target_short") if column in row]
-            st.dataframe(row[["available_utc", *targets, "decision", *features,
-                              "score_long", "score_short"]], hide_index=True, width="stretch")
+            score_columns = [column for column in ("score_long", "score_short", "score_flat") if column in row]
+            detail_columns = ["available_utc", *targets, "decision", *features, *score_columns]
+            if threshold is not None:
+                row = ml_visual_predictions(row, threshold)
+                detail_columns.extend(["visual_winner", "visual_decision"])
+            st.dataframe(row[detail_columns], hide_index=True, width="stretch")
             if isinstance(custom, list):
-                st.write(custom[-1])
+                st.write(custom[-1].replace("<br>", "\n\n") if (trace.name or "").startswith("Target ") else custom[-1])
             elif "score_flat" in data:
                 st.write("Etiqueta de una operación hipotética que alcanzó el objetivo de 2R.")
             elif "target_long" in targets:
@@ -1080,6 +1287,14 @@ def ml_candle_view(run):
         scores = [column for column in ("score_long", "score_short", "score_flat", "confidence") if column in data]
         columns = ["bar_open_utc", "available_utc", *features, "pred_long", "pred_short", *scores, *targets, "decision"]
         display = data[columns].copy()
+        indicator_columns = [column for column in ("macd", "signal", "cross", "rsi14", "ema9", "ema9_cross")
+                             if column in data and column not in display]
+        display = display.join(data[indicator_columns])
+        if threshold is not None:
+            visual = ml_visual_predictions(data, threshold)
+            display = display.join(visual[["visual_winner", "visual_decision"]]).rename(columns={
+                "visual_winner": "Ganadora sin filtro", "visual_decision": "Decisión con umbral visual",
+            })
         display["Estado de ejecución"] = display.available_utc.map(signals.set_index("signal_utc").status)
         for name in ("bar_open_utc", "available_utc"):
             display[name] = display[name].dt.tz_convert(NY).dt.strftime("%H:%M:%S")
@@ -1200,7 +1415,7 @@ def candle_view(run):
     show_candle_chart(figure, 850 if is_macd else 650)
 
 
-def add_macd_panel(figure, data, timeframe, *, native):
+def add_macd_panel(figure, data, timeframe, *, native, row=3, histogram_label="Histograma MACD"):
     timestamp = "bar_open_utc" if native else "available_utc"
     x = ny_axis(data[timestamp])
     opens = data.bar_open_utc.dt.tz_convert(NY).dt.strftime("%H:%M")
@@ -1209,23 +1424,23 @@ def add_macd_panel(figure, data, timeframe, *, native):
     candle_time = "Vela %{customdata} NY<br>"
     colors = {"AQUA": "#0cb9b0", "BLUE": "#3564da", "RED": "#dc4855", "MAROON": "#702744", "YELLOW": "#e7a829"}
     figure.add_bar(x=x, y=data.histogram, marker_color=data.histogram_state.map(colors).fillna("#cbd5e1").tolist(),
-                   width=(timeframe if native else 1) * 39_000, name="Histograma MACD",
+                   width=(timeframe if native else 1) * 39_000, name=histogram_label,
                    text=data.histogram_state, customdata=intervals,
-                   hovertemplate=candle_time + "%{text} · Histograma %{y:.4f}<extra></extra>", row=3, col=1)
+                   hovertemplate=candle_time + "%{text} · Histograma %{y:.6f}<extra></extra>", row=row, col=1)
     for column, title, color in (("macd", "MACD", BLUE), ("signal", "Signal SMA 9", "#a57619")):
         figure.add_scatter(x=x, y=data[column], name=title, mode="lines",
                            line=dict(color=color, shape="linear" if native else "hv"), customdata=intervals,
                            hovertemplate=candle_time + f"{title} " + "%{y:.4f}<extra></extra>",
-                           row=3, col=1)
+                           row=row, col=1)
     for side, title, color in ((1, "Cruce alcista", GREEN), (-1, "Cruce bajista", RED)):
         crosses = data.loc[data.cross.eq(side)]
         figure.add_scatter(x=ny_axis(crosses[timestamp]), y=crosses.signal.tolist(), name=title, mode="markers",
                            marker=dict(color=color, size=9, symbol="circle"),
                            customdata=(opens.loc[crosses.index] + "–" + closes.loc[crosses.index]).tolist(),
                            hovertemplate=candle_time + f"{title} confirmado al cierre" + "<extra></extra>",
-                           row=3, col=1)
-    figure.add_hline(y=0, line_dash="dot", line_color="#64748b", row=3, col=1)
-    figure.update_yaxes(title_text=f"MACD · {timeframe} min", row=3, col=1)
+                           row=row, col=1)
+    figure.add_hline(y=0, line_dash="dot", line_color="#64748b", row=row, col=1)
+    figure.update_yaxes(title_text=f"MACD · {timeframe} min", row=row, col=1)
 
 
 def macd_overlay(figure, data, trade, timeframe, *, price_minutes, native, show_one_r):

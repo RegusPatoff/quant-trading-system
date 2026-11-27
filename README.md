@@ -7,6 +7,9 @@ no decide el mercado de producción. MES y acciones siguen previstos.
 
 ## Instalación en PowerShell
 
+Para trasladar los Parquet y recuperar el dashboard en este equipo, sigue
+[Retomar la investigación](docs/resume_local.md).
+
 Desde la raíz del repositorio:
 
 ```powershell
