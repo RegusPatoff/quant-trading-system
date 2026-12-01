@@ -3,7 +3,8 @@
 import numpy as np
 import pandas as pd
 
-from quant_trading.research.mes_ml_classifier import FEATURE_COLUMNS, features, rsi_wilder
+from quant_trading.research import mes_ml_extrema as extrema, mes_ml_feature_engine as engine, mes_ml_profile as profile
+from quant_trading.research.mes_ml_classifier import FEATURE_COLUMNS, FEATURE_VERSION, features, rsi_wilder
 
 MODEL_FILE = "model_multiclass.txt"
 CLASSES = [-1, 0, 1]
@@ -15,6 +16,59 @@ CONTEXT_FEATURE_COLUMNS = [*FEATURE_COLUMNS, "macd_atr", "rsi14"]
 CONTEXT_FEATURE_VERSION = "2.0.0"
 CONTEXT_FEATURE_RULES = {"macd_atr": "(EMA12(close) - EMA26(close)) / ATR14 Wilder; ATR > 0",
                          "rsi14": "RSI14 Wilder level; original segment reset and seed"}
+CONTEXT_ONLY_STRATEGY = f"{BALANCED_STRATEGY}-MACD-ATR-RSI14"
+PROFILE_LEVELS_STRATEGY = f"{CONTEXT_ONLY_STRATEGY}-PROFILE-LEVELS"
+PROFILE_PRICE_STRATEGY = f"{CONTEXT_ONLY_STRATEGY}-PROFILE-PRICE"
+PROFILE_DISTANCE_STRATEGY = f"{CONTEXT_ONLY_STRATEGY}-PROFILE-DISTANCES"
+PRICE_ACTION_STRATEGY = f"{CONTEXT_ONLY_STRATEGY}-PRICE-ACTION"
+# Each stage appends its features to the preceding model's input schema.
+PROFILE_STAGES = {
+    PROFILE_LEVELS_STRATEGY: (CONTEXT_ONLY_STRATEGY, "3.1.0", profile.LEVELS),
+    PROFILE_PRICE_STRATEGY: (PROFILE_LEVELS_STRATEGY, "3.2.0", profile.PRICE),
+    PROFILE_DISTANCE_STRATEGY: (PROFILE_PRICE_STRATEGY, "3.3.0", profile.DISTANCES),
+}
+FEATURE_ADDITIONS = PROFILE_STAGES | {
+    PRICE_ACTION_STRATEGY: (CONTEXT_ONLY_STRATEGY, "3.4.0", profile.PRICE_ACTION),
+}
+FEATURE_STUDY = "MES-ML-FEATURE-STUDY-001"
+ALL_FEATURE_STUDY = f"{FEATURE_STUDY}-ALL"
+VOLUME_VALUE = f"{FEATURE_STUDY}-VOLUME-VALUE"
+FEATURE_ABLATION = f"{FEATURE_STUDY}-ABLATION"
+STUDY_GROUPS = {f"{FEATURE_STUDY}-{group}": group for group in engine.GROUPS}
+FEATURE_STUDY_REFERENCES = {CONTEXT_ONLY_STRATEGY: CONTEXT_STRATEGY} | {
+    name: reference for name, (reference, _, _) in FEATURE_ADDITIONS.items()
+}
+COMPARISON_FEATURES = {
+    BALANCED_STRATEGY: (FEATURE_VERSION, FEATURE_COLUMNS),
+    CONTEXT_STRATEGY: (CONTEXT_FEATURE_VERSION, CONTEXT_FEATURE_COLUMNS),
+    CONTEXT_ONLY_STRATEGY: ("3.0.0", ["macd_atr", "rsi14"]),
+}
+for strategy, (reference, version, added_columns) in FEATURE_ADDITIONS.items():
+    COMPARISON_FEATURES[strategy] = version, [*COMPARISON_FEATURES[reference][1], *added_columns]
+for strategy, group in STUDY_GROUPS.items():
+    columns = engine.columns(group)
+    ordered = columns if group in ("BASE", "ALL") else [*FEATURE_COLUMNS, *columns]
+    COMPARISON_FEATURES[strategy] = (f"{engine.VERSION}-multiclass-{group.lower()}", ordered)
+STUDY_GROUPS[VOLUME_VALUE] = "VOLUME-VALUE"
+COMPARISON_FEATURES[VOLUME_VALUE] = (
+    f"{engine.VERSION}-multiclass-volume-value",
+    [*engine.columns("BASE"), *engine.columns("VOLUME"), *engine.columns("VALUE")],
+)
+STUDY_GROUPS[FEATURE_ABLATION] = "ABLATION"
+FEATURE_SCHEMAS = dict(COMPARISON_FEATURES.values())
+CAPPED_PROFILE_STRATEGY = f"{PROFILE_DISTANCE_STRATEGY}-STOP-CAP12"
+CAPPED_PROFILE_SELECTED = f"{CAPPED_PROFILE_STRATEGY}-FEATURE-SELECTION"
+CAPPED_STRATEGIES = {CAPPED_PROFILE_STRATEGY, CAPPED_PROFILE_SELECTED}
+CAP_FEATURE_SETS = {
+    "all": COMPARISON_FEATURES[PROFILE_DISTANCE_STRATEGY],
+    "context": COMPARISON_FEATURES[CONTEXT_ONLY_STRATEGY],
+    "context_levels": COMPARISON_FEATURES[PROFILE_LEVELS_STRATEGY],
+    "context_distances": ("4.0.0", ["macd_atr", "rsi14", *profile.DISTANCES]),
+    "distances": ("4.1.0", profile.DISTANCES),
+    "context_distances_close": ("4.2.0", ["macd_atr", "rsi14", *profile.PRICE, *profile.DISTANCES]),
+}
+FEATURE_SCHEMAS.update(dict(CAP_FEATURE_SETS.values()))
+FEATURE_SCHEMAS.update(dict(extrema.FEATURE_SCHEMAS.values()))
 CONFIDENCE_RULES = {
     "candidate_thresholds": [.40, .45, .50, .55, .60],
     "validation_years": ["2021", "2022"],
@@ -22,6 +76,13 @@ CONFIDENCE_RULES = {
     "comparison": "winning directional score >= threshold",
 }
 SCORE_FIELDS = ["score_flat", "predicted_class", "confidence", "confidence_rejected"]
+
+
+def ablation_schema(columns):
+    ordered = [column for column in engine.GROUPS["ALL"] if column in columns]
+    if not ordered or ordered != list(columns):
+        raise ValueError("La ablación requiere un subconjunto no vacío en el orden de ALL")
+    return f"{engine.VERSION}-multiclass-ablation", ordered
 
 
 def targets_at_2r(index, events):
@@ -48,17 +109,21 @@ def context_features(indicator):
 
 
 def fit(matrix, target, *, class_weight=None, feature_columns=FEATURE_COLUMNS):
+    if feature_columns not in FEATURE_SCHEMAS.values():
+        raise ValueError("Esquema de variables multicategoría no admitido")
+    return fit_feature_subset(matrix, target, feature_columns, class_weight=class_weight)
+
+
+def fit_feature_subset(matrix, target, columns, *, class_weight=None):
     from lightgbm import LGBMClassifier
 
     if class_weight not in (None, "balanced"):
         raise ValueError("class_weight debe ser None o balanced")
-    if feature_columns not in (FEATURE_COLUMNS, CONTEXT_FEATURE_COLUMNS):
-        raise ValueError("Esquema de variables multicategoría no admitido")
     eligible = target.notna()
     if set(target.loc[eligible]) != set(CLASSES):
         raise ValueError("El entrenamiento multicategoría requiere ejemplos LONG, SHORT y FLAT")
     model = LGBMClassifier(**MODEL_OPTIONS, class_weight=class_weight).fit(
-        matrix.loc[eligible, feature_columns], target.loc[eligible].astype(int),
+        matrix.loc[eligible, columns], target.loc[eligible].astype(int),
     )
     if model.classes_.tolist() != CLASSES:
         raise ValueError("El orden de las clases no coincide con el esquema archivado")
@@ -74,9 +139,15 @@ def apply_confidence(scores, threshold):
 
 
 def infer(booster, matrix, threshold, *, feature_columns=FEATURE_COLUMNS):
-    x = matrix[feature_columns]
-    if feature_columns not in (FEATURE_COLUMNS, CONTEXT_FEATURE_COLUMNS) or booster.feature_name() != feature_columns:
+    if feature_columns not in FEATURE_SCHEMAS.values():
         raise ValueError("Las variables y su orden no coinciden con el modelo multicategoría")
+    return score_feature_subset(booster, matrix, threshold, feature_columns)
+
+
+def score_feature_subset(booster, matrix, threshold, columns):
+    if booster.feature_name() != list(columns):
+        raise ValueError("Las variables y su orden no coinciden con el modelo multicategoría")
+    x = matrix[list(columns)]
     probabilities = pd.DataFrame(
         booster.predict(x, num_threads=1, validate_features=True),
         index=x.index, columns=["score_short", "score_flat", "score_long"],
@@ -124,3 +195,49 @@ def classification(target, scored):
         "confusion_matrix": confusion_matrix(actual, predicted, labels=CLASSES).tolist(),
         "below_threshold": int(scored.confidence_rejected.sum()),
     }
+
+
+def predictive_study_metrics(target, scored):
+    """Measure thresholded decisions and unthresholded class probabilities separately."""
+    from sklearn.metrics import average_precision_score, balanced_accuracy_score, classification_report
+    from sklearn.metrics import confusion_matrix, log_loss, roc_auc_score
+
+    eligible = target.notna()
+    actual = target.loc[eligible].astype(int)
+    predicted = (scored.pred_long - scored.pred_short).loc[eligible]
+    probabilities = scored.loc[eligible, ["score_short", "score_flat", "score_long"]].to_numpy(dtype=float)
+    one_hot = (actual.to_numpy()[:, None] == np.asarray(CLASSES)).astype(int)
+
+    def metrics(decisions, probability):
+        classification = classification_report(actual, decisions, labels=CLASSES, target_names=CLASS_NAMES,
+                                               output_dict=True, zero_division=0)
+        table = confusion_matrix(actual, decisions, labels=CLASSES)
+        pred_counts = table.sum(axis=0)
+        directional = int(pred_counts[0] + pred_counts[2])
+        correct = int(table[0, 0] + table[2, 2])
+        per_class = {name: {**classification[name], "support": int(classification[name]["support"])}
+                     for name in CLASS_NAMES}
+        auc, precision = {}, {}
+        for i, name in enumerate(CLASS_NAMES):
+            both = len(np.unique(one_hot[:, i])) == 2
+            auc[name] = float(roc_auc_score(one_hot[:, i], probability[:, i])) if both else None
+            precision[name] = float(average_precision_score(one_hot[:, i], probability[:, i])) if both else None
+        return {
+            "accuracy": float(np.trace(table) / table.sum()),
+            "balanced_accuracy": float(balanced_accuracy_score(actual, decisions)),
+            "macro_f1": classification["macro avg"]["f1-score"],
+            "weighted_f1": classification["weighted avg"]["f1-score"], "per_class": per_class,
+            "confusion_matrix": table.tolist(), "predictions": dict(zip(CLASS_NAMES, map(int, pred_counts), strict=True)),
+            "directional_precision": correct / directional if directional else None,
+            "directional_correct": correct, "directional_incorrect": directional - correct,
+            "errors": {"long_instead_of_short": int(table[0, 2]), "short_instead_of_long": int(table[2, 0]),
+                       "direction_instead_of_flat": int(table[1, 0] + table[1, 2]),
+                       "flat_instead_of_direction": int(table[0, 1] + table[2, 1])},
+            "log_loss": float(log_loss(actual, probability, labels=CLASSES)),
+            "brier_multiclass": float(np.square(probability - one_hot).sum(axis=1).mean()),
+            "roc_auc_ovr": auc, "average_precision_ovr": precision,
+        }
+
+    flat = np.zeros_like(probabilities)
+    flat[:, 1] = 1.
+    return {"model": metrics(predicted, probabilities), "always_flat": metrics(np.zeros(len(actual), dtype=int), flat)}

@@ -83,11 +83,12 @@ def five_minute_bars(minutes):
     return aggregated.loc[grouped.size().eq(5)]
 
 
-def opening_range(minutes, session_start):
-    """Compute the range only if all 15 source minutes are present."""
-    end = session_start + 15 * MINUTE
+def opening_range(minutes, session_start, *, window_minutes=15, bar_minutes=1):
+    """Compute the range from an exact sequence of complete, open-labeled bars."""
+    end = session_start + window_minutes * MINUTE
     window = minutes.loc[(minutes.index >= session_start) & (minutes.index < end)]
-    if len(window) != 15 or window.high.max() <= window.low.min():
+    expected = pd.date_range(session_start, end, freq=bar_minutes * MINUTE, inclusive="left")
+    if not window.index.equals(expected) or window.high.max() <= window.low.min():
         return None
     return float(window.low.min()), float(window.high.max())
 

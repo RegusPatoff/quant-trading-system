@@ -36,6 +36,13 @@ conda run --no-capture-output -n quant-trading python -s -m streamlit run script
 Abre `http://127.0.0.1:8501`. Si cambias la ubicación del catálogo, define
 `$env:QUANT_CATALOG` antes de iniciar Streamlit. Usa `Ctrl+C` para detenerlo.
 
+**Mostrar archivados**, en la barra lateral, incluye el historial archivado
+en la vista actual. Para consultar también las ejecuciones con pérdidas,
+desactiva **Solo P&L neto positivo**. El comando `archive-all` del catálogo
+marca todas las fichas y ejecuciones existentes como archivadas. Conserva
+sus identificadores, notas y artefactos. Una ejecución nueva activa su
+ficha y deja archivadas sus ejecuciones anteriores.
+
 **Solo P&L neto positivo** está activado por defecto. En el Explorador
 aparece justo debajo de **Experimentos** y en el resto de vistas se
 encuentra en la barra lateral. El filtro muestra las ejecuciones completadas
@@ -83,6 +90,15 @@ cuyo P&L neto es mayor que cero. Desactívalo para consultar el historial comple
   En LightGBM, los controles independientes separan targets retrospectivos,
   predicciones, entradas, salidas, stop-loss y take-profit. La selección
   de una operación abre su ventana de velas, con sus features y scores.
+  Los targets aparecen por defecto como flechas rellenas, igual que en
+  **Etiquetas**. Los rombos huecos indican predicciones al cierre y los
+  triángulos grandes indican el precio de entrada. LONG queda debajo de
+  la vela y SHORT encima en las marcas de target y predicción.
+  En las ejecuciones con filtro por extremos, **Etiquetas en el gráfico**
+  permite ver **Todas**, **Iniciales**, **Conservadas** o **Eliminadas**.
+  Las flechas marcan los candidatos, los círculos azules los conservados
+  y las cruces los eliminados o sin evaluar. El detalle al pasar el cursor
+  muestra el motivo y el P&L hipotético o recorrido neto cuando esté disponible.
   En los modelos multicategoría, **Predicciones a mostrar** permite elegir
   **Con filtro de confianza** o **Todas (sin filtro de confianza)**.
   La segunda opción muestra la clase ganadora de cada vela con scores
@@ -104,6 +120,11 @@ cuyo P&L neto es mayor que cero. Desactívalo para consultar el historial comple
   decisiones visuales con las archivadas. Los modelos antiguos de dos
   clasificadores independientes conservan sus controles originales y no
   se les atribuye una tercera clase FLAT.
+  **Variables por vela, predicciones y targets** incluye **Delta estimado
+  (contratos)** junto a las variables del modelo. En las ejecuciones que
+  usan `volume_delta`, la tabla se abre por defecto y muestra el valor
+  archivado cuando está disponible. El detalle al pasar por una vela
+  también lo muestra.
   En los **targets retrospectivos** de las variantes con etiquetas de
   P&L, el tooltip muestra la regla de selección, el umbral de etiquetado,
   el P&L neto hipotético, entrada, salida, motivo de salida y comisiones.
@@ -119,7 +140,7 @@ cuyo P&L neto es mayor que cero. Desactívalo para consultar el historial comple
   por separado; no intervienen en la selección del target.
   Se incluyen las variables archivadas de esa misma vela (`macd_diff`,
   `rsi_change`, `price_vs_ema9` y las demás features configuradas), con la
-  hora de cierre en NY. El rombo permanece en la apertura de la vela.
+  hora de cierre en NY. La flecha permanece en la apertura de la vela.
   Si faltan o no se pueden verificar los eventos, el visor avisa y marca
   el P&L como no disponible. No lo estima a partir de las operaciones del
   backtest ni recalcula las etiquetas. Los targets de experimentos antiguos

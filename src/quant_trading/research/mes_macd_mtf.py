@@ -188,6 +188,8 @@ def prepare(bars, warmup, start, end, timeframe, degraded_dates=(), *, execution
 
 class Policy:
     observe_minutes = True
+    max_entry_risk_points = 12.0
+    stop_atr_multiple = 1.5
 
     def __init__(self, opening, crosses, colored, *, zero_line=False,
                  entry_cutoff=ENTRY_CUTOFF, liquidation=LIQUIDATION):
@@ -232,9 +234,9 @@ class Policy:
             return "histogram_filter"
         if pd.isna(signal["atr"]):
             return "atr_warmup"
-        distance = ceil(1.5 * signal["atr"] / mes_orb.TICK) * mes_orb.TICK
+        distance = ceil(self.stop_atr_multiple * signal["atr"] / mes_orb.TICK) * mes_orb.TICK
         signal.update(stop_distance=distance, estimated_risk_points=distance)
-        return "authorized" if 2 <= distance <= 12 else "entry_risk"
+        return "authorized" if 2 <= distance <= self.max_entry_risk_points else "entry_risk"
 
     def missing_entry(self, signal):
         return "missing_entry_bar"

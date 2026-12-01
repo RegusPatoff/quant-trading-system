@@ -451,3 +451,299 @@ etiquetas y variables originales, parámetros y pesos idénticos, umbral
 fijo, igualdad de costes y reglas de ejecución, conciliación de P&L,
 ausencia de solapamientos y posiciones nocturnas, y exclusión de 2026.
 Las predicciones guardadas coinciden con la inferencia del modelo recargado.
+
+#### Estudio secuencial de variables
+
+Con `--feature-study` y el identificador del modelo `BALANCED-CONTEXT`,
+se ejecutan cuatro variantes acumulativas. La primera usa exclusivamente
+`macd_atr` y `rsi14`. Las siguientes añaden VAH, VAL y POC de la sesión
+actual, el cierre de la vela y, por último, las tres distancias firmadas
+desde ese cierre a los niveles en puntos.
+
+Los niveles usan el perfil aproximado de OHLCV de velas de 5 minutos
+terminadas antes de la vela de señal. Se reinicia cada día a las 09:30 NY
+y se usa el área de valor del 70 %. Los niveles sin historial suficiente
+o después de un hueco se registran como ausentes. El cierre y las
+distancias se entregan al modelo al cierre de la vela de señal.
+
+Cada paso se compara con el anterior. Todos conservan las mismas etiquetas
+y muestras, pesos de clase, umbral de 0,55, horario, riesgo y replay.
+Si ninguno supera el P&L del control de cinco variables en ambos periodos
+a 2 ticks sin aumentar el drawdown, se añade una rama con el retorno de
+tres velas en ATR, la posición del cierre dentro de su rango y el volumen
+relativo a las seis velas anteriores. Esa rama parte del modelo de dos
+variables. Los periodos 2023 y 2024–2025 son comparaciones exploratorias.
+2026 queda reservado.
+
+```powershell
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_ml_balanced --feature-study --reference-model-id $modelId --ticks 0 1 2
+```
+
+#### Auditoría de ejecución de MULTICLASS-2R a un minuto
+
+`MES-ML-CLASSIFIER-001-MULTICLASS-2R-EXECUTION-5M1M` conserva las
+predicciones y el umbral archivados del modelo de una entrada por sesión.
+Verifica las velas de señal, sus timestamps y el manifiesto de
+predicciones antes de simular. Entra en la primera apertura exacta de
+un minuto tras el cierre de señal. Los stops y objetivos se observan con
+OHLC de un minuto y conservan la prioridad del stop si ambos se alcanzan
+dentro del mismo minuto. El trailing solo se actualiza al cierre de una
+vela completa de cinco minutos, con efecto desde la apertura siguiente.
+
+El replay empareja resultados contra el control de 5 minutos por sesión
+y por señal, y simula VALUE-BREAKOUT de señales 5m y ejecución 1m sobre
+las mismas sesiones y costes. Las velas del visor son las velas de señal.
+Se comparan 2023 y 2024–2025, con 2026 reservado.
+
+```powershell
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_ml_classifier backtest --multiclass-2r-execution-audit --model-id $modelId --timeframe 5 --ticks 2
+```
+
+#### PROFILE-DISTANCES con stop limitado a 12 puntos
+
+`PROFILE-DISTANCES-STOP-CAP12` usa el mínimo entre la distancia a
+1,5 ATR redondeada al tick y 12 puntos. Sigue rechazando distancias
+inferiores a 2 puntos. El objetivo se fija a 2R desde el fill con esa
+distancia de riesgo. El etiquetado se vuelve a simular con esa misma
+regla y los costes originales de 2 ticks y 0,75 USD por lado. Las
+variables, el umbral fijo de 0,55 y las reentradas proceden del control
+`PROFILE-DISTANCES`.
+
+Se ejecutan escenarios a 0, 1 y 2 ticks en 2023 y 2024–2025.
+La selección de variables solo se activa si mejora el P&L neto a
+2 ticks en ambos periodos frente al control. La sesión de diseño del
+4 de enero de 2023 figura en los backtests completos y se excluye de
+esa decisión. 2026 queda reservado.
+
+Si el stop supera la comparación, se prueban seis conjuntos fijos con
+validación cronológica en 2021 y 2022 y entrenamiento previo a cada
+ventana. Se elige el mayor P&L neto conjunto a 2 ticks, con desempates
+por menor drawdown y menor número de variables. Solo el elegido se
+reentrena con 2019–2022 y se evalúa en los periodos posteriores.
+
+```powershell
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_ml_stop_cap --reference-model-id $modelId
+```
+### MES-ML-CLASSIFIER-001-EXTREMA-NET-PNL
+
+Este experimento conserva la ejecución de `PROFILE-DISTANCES` con barras de
+cinco minutos, stop inicial de 1,5 ATR entre 2 y 12 puntos, objetivo de 2R,
+trailing y reentradas. El nuevo etiquetado tiene dos fases:
+
+1. Detecta extremos de cierre con prominencia de 1 punto, separación de
+   10 velas y radio de 2 velas alrededor de cada extremo. Complementa
+   esa detección con extremos de máximo o mínimo de vela con prominencia
+   de 1 punto. Agrupa por sesión, segmento y contrato.
+2. Conserva cada candidato si su operación hipotética desde la apertura
+   siguiente produjo P&L neto positivo con 0,75 USD y 2 ticks por lado.
+   En conflicto gana el mayor neto y el empate se etiqueta FLAT. Las
+   operaciones cierran con la política normal, que incluye el objetivo 2R.
+
+El proceso verifica cobertura de ambas direcciones en cada vela elegible
+contra las simulaciones archivadas y deja un `label_audit.csv` por fecha.
+Los eventos Parquet explican cada candidato descartado, incluidos los
+fills rentables fuera de ambas condiciones de extremo. La auditoría
+comprueba cobertura respecto a ese simulador y a esas sesiones elegibles.
+Los extremos retrospectivos y el P&L futuro intervienen en las etiquetas.
+El replay recibe solamente las predicciones hechas con indicadores causales.
+
+Las 12 combinaciones se ordenan por F1 macro de las predicciones forward
+de 2021 y 2022, con umbral fijo de 0,55. El conjunto elegido se reentrena
+con 2019–2022 y se evalúa en 2023 con 0, 1 y 2 ticks por lado, emparejado
+con `PROFILE-DISTANCES`. La auditoría de 2023 no participa en el ranking.
+El resumen del dashboard muestra la auditoría y el ranking de variables.
+
+### FeatureEngine de 18 variables
+
+`--feature-group` activa el esquema `2.0.0-features18` con las etiquetas
+de extremos y los dos clasificadores binarios originales. Cada grupo
+selecciona solo sus variables. `ALL` concatena los grupos en este orden:
+
+| Grupo | Columnas en orden |
+| --- | --- |
+| BASE | `macd_diff`, `rsi_change`, `price_vs_ema9` |
+| PRICE | `return_3_atr`, `close_location`, `upper_wick_ratio`, `lower_wick_ratio`, `distance_high_12_atr`, `distance_low_12_atr` |
+| VOLATILITY | `atr_pct`, `range_to_atr` |
+| VOLUME | `relative_volume`, `volume_pressure_proxy` |
+| VALUE | `distance_vah_atr`, `distance_val_atr`, `distance_vwap_atr` |
+| CONTEXT | `minutes_from_open`, `opening_range_position` |
+
+La temporalidad rige señales, ejecución, ventanas de indicadores y
+snapshots. MACD reutiliza EMA12, EMA26 y Signal SMA9. RSI14 y ATR14
+mantienen el suavizado de Wilder y el reinicio por segmento. El retorno,
+los extremos de 12 velas y la presión de volumen usan el historial local
+de la sesión y del segmento. `close_location` usa la fracción sin centrar.
+Los tres campos BASE se conservan en los archivos de diagnóstico para
+todos los grupos. La matriz efectiva del modelo contiene solo el grupo
+seleccionado, en el orden registrado.
+
+El volumen relativo usa la mediana de la misma hora de apertura de vela
+en Nueva York en las 20 sesiones regulares previas del contrato. Una
+franja ausente deja ese histórico sin calcular. Después de un rollover se
+reconstruye el historial con el nuevo contrato. El pipeline lee hasta 60
+días naturales previos de calentamiento cuando están disponibles.
+VAH, VAL y VWAP usan el historial continuo de la sesión hasta la apertura
+de la vela evaluada. El rango de apertura de 09:30 a 10:00 requiere
+sus velas completas y su posición se publica desde el cierre de las 10:00.
+Los calentamientos, huecos y denominadores cero dejan valores ausentes.
+LightGBM conserva estos valores como ausentes en el grupo seleccionado.
+
+Desde PowerShell, establece la ruta del snapshot Parquet local y elige
+una temporalidad y grupo. Con `--period validation` se evalúa 2023 con
+el entrenamiento del pipeline hasta 2022. `--period diagnostic` evalúa
+2024–2025. Sin `--period` se ejecutan ambos periodos.
+
+```powershell
+$env:MES_PARQUET_DIR = 'C:/ruta/al/snapshot-local'
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_ml_classifier all --feature-group ALL --timeframe 5 --period validation --ticks 2
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_ml_classifier all --feature-group PRICE --timeframe 1 --period validation --ticks 2
+```
+
+También puedes usar `train` y después `predict` y `backtest` con
+`--model-id` y la misma temporalidad. Cada backtest registra grupo,
+versión, columnas, reglas, huellas y referencias de entrenamiento e
+inferencia en el catálogo. **Explorador → Grupo de variables** filtra
+los resultados. El **Resumen** presenta las métricas y el orden de
+columnas usado por el modelo.
+
+### MES-ML-FEATURE-STUDY-001
+
+El estudio usa un único LightGBM multiclase balanceado por conjunto, con umbral direccional fijo de 0,55. BASE tiene las tres variables históricas. PRICE, VOLATILITY, VOLUME, VALUE y CONTEXT añaden sus respectivas variables a BASE en el orden del FeatureEngine. ALL usa las 18 variables.
+
+El modelo balanceado PROFILE-DISTANCES aporta las filas y etiquetas 2R archivadas, así como el control financiero. El comando verifica sus manifiestos y coteja las velas, ATR y variables BASE con los archivos originales. Las variables sin historial suficiente conservan su valor ausente para LightGBM. Se mantiene el calentamiento de 14 días del conjunto congelado, por lo que al principio de una partición puede faltar el volumen relativo incluso sin rollover.
+
+El entrenamiento abarca del 6 de mayo de 2019 al 31 de diciembre de 2022. El ranking se decide por F1 macro en 2023, con precisión direccional y recall direccional medio como desempates. El periodo 2024–2025 se reporta como diagnóstico por su uso anterior en investigación. Las decisiones de trading y las métricas predictivas se reportan por separado. El año 2026 queda reservado.
+
+```powershell
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_ml_feature_study --reference-model-id 4c54ed32ca989cf4a4ab4ad93d03c935939956bf67cb8a9a77a1ddc8e7eb16ad --dataset $env:MES_PARQUET_DIR
+```
+
+Los 42 backtests de 5 minutos se registran en el catálogo. En el dashboard, desmarca **Solo P&L neto positivo** para revisar los siete grupos y selecciona **Resumen** o **Velas**. El informe consolidado en `artifacts/mes_ml_classifier_001/study18/` incluye `predictive.csv`, `trading.csv`, `breakdowns.csv` y la configuración versionada. Cada run enlaza sus predicciones archivadas, operaciones, curva de equity y verificación de integridad.
+
+#### BASE + VOLUME + VALUE
+
+La extensión `VOLUME-VALUE` usa las tres variables BASE, las dos de VOLUME y las tres de VALUE en ese orden. Genera seis backtests nuevos, emparejados por partición y coste, e incorpora los resultados verificados de los siete grupos originales a un informe nuevo.
+
+```powershell
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_ml_feature_study --reference-model-id 4c54ed32ca989cf4a4ab4ad93d03c935939956bf67cb8a9a77a1ddc8e7eb16ad --dataset $env:MES_PARQUET_DIR --add-volume-value-to ac65642546d8ad80a38f5eddea296e5046644c68bd30c75ffb6e0d90fc257605
+```
+
+#### Eliminación iterativa de variables de ALL
+
+`MES-ML-FEATURE-STUDY-001-ABLATION` prueba en cada ronda retirar por separado cada variable restante y reentrena el modelo balanceado con las etiquetas 2R archivadas. Evalúa 2020, 2021 y 2022 por separado, entrenando cada vez únicamente con los años anteriores disponibles. La media de F1 macro de los tres años manda y los desempates usan precisión direccional y recall medio LONG/SHORT. Retira como máximo una variable por ronda y se detiene cuando todas las retiradas empeoran el criterio. Este procedimiento encuentra un óptimo local para retiradas individuales.
+
+El modelo seleccionado se reentrena hasta 2022 y se compara contra ALL en 2023 y 2024–2025 con 0, 1 y 2 ticks por lado. `candidates.csv` conserva las retiradas probadas y sus efectos para cada año.
+
+```powershell
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_ml_feature_ablation --all-model-id 97103d4c0c031a9564e9ab6da887991175bdb0623e50d565410c38f6f268fe3e --dataset $env:MES_PARQUET_DIR
+```
+
+### MES-RESEARCH-PARETO-001
+
+La búsqueda económica compara cuatro conjuntos LightGBM balanceados (BASE, VOLUME, ALL y ABLATION) con ruptura de área de valor confirmada por MACD, reversión del área de valor y ruptura del rango de apertura. Usa predicciones walk-forward en 2020, 2021 y 2022 y las variables causales archivadas. Cada brazo usa el mismo motor, un contrato MES, una posición simultánea, stop de 1,5 ATR, objetivo 2R y dos ticks por lado para la selección. El refinamiento contrasta trailing frente a stop fijo y el límite opcional de dos operaciones diarias.
+
+El ranking da preferencia a una muestra de al menos 20 operaciones por año, a más años positivos y a la relación P&L/drawdown. La frontera muestra combinaciones en las que mejorar P&L supone aceptar más drawdown. Se congelan los ganadores por familia y los extremos de la frontera antes de reproducirlos en 2023 y 2024–2025 a 0, 1 y 2 ticks por lado. Esos dos periodos ya se consultaron en estudios anteriores. 2026 sigue reservado.
+
+```powershell
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_pareto --all-model-id 97103d4c0c031a9564e9ab6da887991175bdb0623e50d565410c38f6f268fe3e --ablation-model-id b4564acf23ca560c51ee802411b45509105f51cbd3c696a107ebc55f8c4ba1b8 --dataset $env:MES_PARQUET_DIR
+```
+
+#### Concurrencia y tamaño de ML VOLUME 0,65
+
+El script reutiliza las señales direccionales y las velas de cinco minutos archivadas del finalista con stop fijo. Primero reproduce el control de una posición y un MES. Después prueba dos posiciones con un MES, una posición con dos MES y dos posiciones con dos MES. Las posiciones concurrentes se mantienen del mismo lado y cada entrada conserva sus propios stop y objetivo. Una salida intrabar libera la plaza en el cierre observable de la vela. Comisiones, slippage y P&L escalan por contrato. La simulación usa los mismos precios de fill para ambos tamaños y calcula exposición bruta y riesgo inicial abierto.
+
+```powershell
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_volume_sizing --reference d138ba0a32
+```
+
+#### Comparación de concurrencia y tamaño entre ALL y VOLUME
+
+El mismo script acepta un control ALL y conserva sus 18 variables, umbral de 0,55, trailing stop y filtro de riesgo de 2 a 12 puntos. Reproduce los seis controles ALL y genera tres variantes por periodo y escenario de costes. Verifica datos, sesiones y costes antes de incorporar los resultados archivados de VOLUME, con su umbral de 0,65 y stop fijo. `comparison.csv` incluye también las dos referencias de una posición y un MES.
+
+```powershell
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_volume_sizing --reference 1c6593d27f --compare-volume d138ba0a32
+```
+
+#### Aumento del umbral con concurrencia y dos MES
+
+`run_mes_ml_sized_thresholds` sube el umbral de ALL de 0,55 a 0,60 y el de VOLUME de 0,65 a 0,70. Usa solo los scores direccionales archivados y conserva dos posiciones simultáneas del mismo lado, dos MES por entrada y las salidas de cada versión. Reproduce primero las variantes con el umbral anterior y registra los 12 backtests de los umbrales nuevos a 0, 1 y 2 ticks por lado.
+
+```powershell
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_ml_sized_thresholds --all-reference 1c6593d27f --volume-reference d138ba0a32
+```
+
+#### Filtros y salidas iterativos
+
+`run_mes_ml_execution_research` compara filtros horarios, de dirección y de relación con VWAP y EMA9. Reutiliza los clasificadores, las velas de 5 minutos y el motor histórico. Las rondas siguientes comparan un stop de 1,25 ATR, el filtro de riesgo máximo de 8 puntos, objetivo de 1,5R, salida por falta de 0,5R de avance después de seis velas y uso de trailing stop. La salida por falta de avance se evalúa tras el cierre de la sexta vela y se ejecuta en la apertura elegible con las protecciones activas.
+
+Las variantes se ordenan con predicciones walk-forward de 2020–2022 a 2 ticks por lado. La comparación final incluye los ganadores de desarrollo y el filtro exploratorio de entradas antes de las 12:00 NY, motivado por resultados ya consultados. Usa hasta dos posiciones del mismo lado, dos MES por entrada y costes de 0, 1 y 2 ticks por lado. Los resultados de 2023–2025 son retrospectivos y 2026 queda reservado.
+
+```powershell
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_ml_execution_research --all-reference 1c6593d27f --volume-reference d138ba0a32
+```
+
+#### Horario completo y reducido con gestión común
+
+`run_mes_common_exits` parte de las estrategias activas con al menos un backtest positivo y sus escenarios archivados de 0, 1 y 2 ticks. Conserva cada modelo, umbral, dirección, tamaño, concurrencia y límite de entradas por sesión. Reutiliza el stop inicial de 1,5 ATR, el objetivo 2R, el trailing a partir de +1R y la salida al terminar seis velas sin haber alcanzado +0,5R. Compara entradas de 10:00 a 15:30 NY y de 10:00 a 11:55 NY, con liquidación a las 15:55 en ambos casos.
+
+La comparación de 2023–2025 concatena las curvas de equity con un único saldo inicial y calcula el drawdown sobre la curva continua. Local Extrema figura por separado con su ventana archivada de marzo de 2025. El informe `ranking.csv` identifica las alternativas y enlaza sus ejecuciones en el catálogo.
+
+```powershell
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_common_exits
+```
+
+### Evaluación reservada de 2026
+
+`run_mes_holdout_2026` congela la lista de configuraciones activas con P&L positivo en alguna ejecución previa a 2026. Verifica los modelos y reproduce las señales de cada control antes de abrir la partición de 2026. Ejecuta con dos ticks de slippage por lado y conserva el horario, los filtros, el umbral, el tamaño y las salidas de cada variante. El corte temporal se toma del snapshot local y la cobertura indica la última sesión elegible de Nueva York. La evaluación de 2026 requiere autorización expresa y reutiliza los modelos archivados.
+
+```powershell
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_holdout_2026 --dataset $env:MES_PARQUET_DIR
+```
+
+La auditoría posterior `audit_mes_holdout_2026 --selection <id>` verifica los artefactos y desglosa las operaciones por estrategia, horario, dirección, score, riesgo, excursión favorable y motivo de salida. Los pares se cruzan por timestamp de señal y dirección para separar entradas compartidas de operaciones añadidas o desplazadas. El resumen por modelo agrupa las copias de una misma señal antes de comparar horarios.
+
+#### Pruebas aisladas de salidas y concurrencia de VOLUME 0,65
+
+`run_mes_volume_exit_isolation` compara el stop fijo con trailing, salida por falta de +0,5R tras seis velas y un filtro de segunda entrada, cada uno por separado. El filtro permite abrir otra posición del mismo lado si el cierre de la vela de señal es estrictamente favorable respecto al fill efectivo de la posición abierta. El filtro mide avance en precio desde un fill que ya incorpora slippage. Se usan controles de una y dos posiciones y la combinación previa de trailing y salida temporal.
+
+Los escenarios comparten predicciones congeladas, dos contratos MES por entrada, dos ticks de slippage por lado y ventanas de entradas de 10:00 a 11:55 o 15:30 NY. El informe `trading.csv` y el cruce `paired_trades.csv` abarcan 2023, 2024–2025 y la cobertura archivada de 2026. La investigación posterior a la apertura de 2026 se registra como exploratoria en el catálogo.
+
+```powershell
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_volume_exit_isolation
+```
+
+### MES-ML-EXTREMA-VOLUME-DELTA-001
+
+Reutiliza los extremos locales de cierre con propagación de dos velas a cada lado y los extremos de mecha de `EXTREMA-NET-PNL`. Conserva los candidatos cuyo P&L hipotético neto es positivo a dos ticks por lado. Las etiquetas se simulan con el stop inicial de 1,5 ATR14, trailing a partir de un cierre de +1R y cierre horario. El filtro de etiquetas usa estas salidas deterministas antes de ajustar el modelo.
+
+Un único LightGBM balanceado recibe MACD, cambio de RSI, distancia a EMA9, volumen relativo, presión de volumen y delta estimado. El delta repite el cálculo del dashboard sobre cada vela completa de cinco minutos. Es el volumen positivo si el cierre supera la apertura, negativo si cierra por debajo y cero si son iguales. El snapshot OHLCV carece de volumen agresor comprador y vendedor.
+
+Con score direccional de 0,65 o mayor, la simulación abre dos MES en la apertura de la siguiente vela entre las 10:00 y las 15:30 NY. Una señal contraria confirmada cierra al siguiente open si el stop vigente no se activa primero. Si todavía se admiten entradas, puede abrirse la posición inversa en esa apertura después de cerrar la anterior. La liquidación es a las 15:55 NY y se mantiene un máximo de una posición simultánea. El backtest usa stop inicial, trailing, salida por señal contraria y liquidación horaria. Las etiquetas y el replay prescinden del objetivo fijo.
+
+El modelo se entrena con mayo de 2019 a diciembre de 2022 y se congela para 2023, 2024–2025 y el tramo de 2026 cubierto por el snapshot. Ejecuta 0, 1 y 2 ticks por lado. El informe compara contra las variantes archivadas de VOLUME con cobertura y costes equivalentes, conservando el tamaño propio de cada referencia. 2026 ya se había consultado y el nuevo análisis es retrospectivo.
+
+```powershell
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_ml_volume_delta --dataset $env:MES_PARQUET_DIR
+```
+
+#### Variante RISK15
+
+`MES-ML-EXTREMA-VOLUME-DELTA-001-RISK15` eleva a 15 puntos el riesgo máximo de una entrada tanto en el filtrado de etiquetas como en la ejecución. Conserva el cálculo de 1,5 ATR14, el riesgo mínimo de dos puntos y el redondeo al tick. Por encima de 15 puntos, el motor rechaza la entrada.
+
+Regenera las etiquetas y ajusta un nuevo LightGBM balanceado con 2019–2022. En 2023, 2024–2025 y el tramo retrospectivo de 2026 compara en las mismas sesiones y a 0, 1 y 2 ticks contra los nueve controles archivados de 12 puntos. El informe conserva ambas referencias y los resultados emparejados por sesión.
+
+```powershell
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_ml_volume_delta --risk-limit 15 --dataset $env:MES_PARQUET_DIR
+```
+
+#### Variante ATR1-H5
+
+`MES-ML-EXTREMA-VOLUME-DELTA-001-ATR1-H5` propaga dos velas a cada lado de los extremos de cierre y de mecha. Simula cada dirección por separado con 2 ticks y 0,75 USD por lado. El stop inicial se fija a un ATR14 de Wilder de la vela de señal, redondeado hacia arriba al tick, desde el fill efectivo. Las distancias válidas carecen de un mínimo o máximo adicional en puntos. El primer cierre favorable de +1R coloca el stop en el fill desde la apertura siguiente. Los nuevos cierres más favorables permiten ajustar el stop a 1R del cierre.
+
+Una hipotética posición abierta sale en la apertura que sigue a la quinta vela completa o a las 15:55 NY, lo que ocurra antes. Una protección activa tiene prioridad sobre la salida temporal si la apertura activa el stop. Los huecos durante la simulación dejan la dirección sin evaluar. La etiqueta exige P&L neto positivo después de costes.
+
+El backtest conserva la misma protección y prescinde del cierre a cinco velas. Sale por stop, señal contraria con score de al menos 0,65 o liquidación a las 15:55 NY. Usa dos MES, una posición simultánea y entradas de 10:00 a 15:30 NY. Las comparaciones abarcan todas las ejecuciones compatibles de VOLUME, incluidos los límites de 12 y 15 puntos, en 2023, 2024–2025 y 2026 retrospectivo a 0, 1 y 2 ticks por lado.
+
+```powershell
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_ml_volume_delta --atr1-h5 --dataset $env:MES_PARQUET_DIR
+```

@@ -94,6 +94,29 @@ def test_context_requires_matching_training_dataset(reference, tmp_path, indicat
         balanced.train_reference(directory, tmp_path, {}, context_indicator=indicator, context_metadata={"other": True})
 
 
+def test_feature_study_trains_two_variables_then_appends_causal_profile(reference, tmp_path, indicator):
+    directory, metadata = reference
+    contextual = balanced.train_reference(directory, tmp_path, {}, context_indicator=indicator,
+                                          context_metadata=metadata)
+    reduced = balanced.train_reference(contextual, tmp_path, {}, context_metadata=metadata,
+                                       study=multi.CONTEXT_ONLY_STRATEGY)
+    base = pd.read_parquet(reduced / "features.parquet")
+    extra = pd.DataFrame({"vah": 4002., "val": 3998., "poc": 4000.}, index=base.index)
+    extra.loc[base.index[0], :] = np.nan
+    levels = balanced.train_reference(reduced, tmp_path, {}, context_metadata=metadata,
+                                      study=multi.PROFILE_LEVELS_STRATEGY, study_values=extra)
+    model = runner.load_model(reduced, ml.MULTICLASS_2R)
+    assert model.feature_name() == ["macd_atr", "rsi14"]
+    assert runner.load_model(levels, ml.MULTICLASS_2R).feature_name() == ["macd_atr", "rsi14", "vah", "val", "poc"]
+    for name in ("labels.parquet", "label_events.parquet"):
+        pd.testing.assert_frame_equal(pd.read_parquet(contextual / name), pd.read_parquet(levels / name))
+    actual = pd.read_parquet(levels / "features.parquet")
+    pd.testing.assert_frame_equal(actual[base.columns], base)
+    pd.testing.assert_frame_equal(actual[extra.columns], extra)
+    with pytest.raises(ValueError, match="observaciones causales"):
+        balanced.attach_study_columns(base, multi.PROFILE_LEVELS_STRATEGY, extra.iloc[1:])
+
+
 def test_context_rejects_missing_warmup_or_nonfinite_inputs(indicator):
     matrix = indicator.join(ml.features(indicator)).dropna(subset=ml.FEATURE_COLUMNS)
     with pytest.raises(ValueError, match="coinciden"):

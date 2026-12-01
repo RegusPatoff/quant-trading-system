@@ -67,6 +67,55 @@ def test_missing_artifacts_and_failed_runs(tmp_path):
     assert "trades.csv" in runs["incomplete"]["issue"]
 
 
+def test_archive_all_preserves_history_and_only_new_runs_reactivate_an_experiment(tmp_path):
+    catalog = Catalog(tmp_path / "catalog.sqlite3")
+    experiment = catalog.create("Original", "ORB", "CME", "Hypothesis")
+    unused = catalog.create("Unused", "MACD", "CME", "Hypothesis")
+    catalog.append_note(experiment, "Original note")
+    original = bundle(tmp_path / "original")
+    catalog.import_run(experiment, original)
+    fingerprint = catalog.runs(experiment)[0]["fingerprints"]
+
+    assert catalog.archive_all() == (2, 1)
+    assert catalog.archive_all() == (0, 0)
+    assert catalog.experiments(include_archived=False) == []
+    assert catalog.runs(include_archived=False) == []
+    assert {row["id"] for row in catalog.experiments()} == {experiment, unused}
+    assert catalog.runs(experiment)[0]["fingerprints"] == fingerprint
+    assert catalog.journal(experiment)[0]["body"] == "Original note"
+    assert all(file_hash(original / name) == digest for name, digest in fingerprint.items())
+
+    catalog.import_run(experiment, original)
+    assert catalog.experiments(include_archived=False) == []
+    catalog.import_run(experiment, bundle(tmp_path / "new", run_id="new"))
+    active, = catalog.experiments(include_archived=False)
+    assert active["id"] == experiment and active["run_count"] == 1
+    assert [row["id"] for row in catalog.runs(include_archived=False)] == ["new"]
+    assert len(catalog.runs(experiment)) == 2
+
+
+def test_dashboard_starts_empty_and_can_show_archived_runs(tmp_path, monkeypatch):
+    pytest.importorskip("pandas")
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("plotly")
+    app_test = pytest.importorskip("streamlit.testing.v1").AppTest
+    monkeypatch.setenv("QUANT_CATALOG", str(tmp_path / "research.sqlite3"))
+    catalog = Catalog()
+    experiment = catalog.create("Archived", "ORB", "CME", "Test hypothesis")
+    catalog.import_run(experiment, bundle(tmp_path / "run", net_profit_usd=10))
+    catalog.archive_all()
+
+    app = app_test.from_file(str(Path(__file__).resolve().parents[1] / "scripts/research_dashboard.py")).run()
+    assert not app.exception and not app.dataframe
+    app.sidebar.radio[0].set_value("Resumen").run()
+    assert not app.exception and not app.selectbox
+    app.checkbox(key="include_archived").check().run()
+    assert not app.exception and any("Archived" in label for label in app.selectbox[0].options)
+    app.sidebar.radio[0].set_value("Explorador").run()
+    assert not app.exception
+    assert list(app.dataframe[0].value["Nombre"]) == ["Archived"]
+
+
 def test_dashboard_reader_and_comparison(tmp_path):
     pytest.importorskip("pandas")
     pytest.importorskip("pyarrow")
@@ -282,7 +331,7 @@ def test_dashboard_filters_nonpositive_runs_in_explorer_and_selectors(tmp_path, 
 
     app = app_test.from_file(str(Path(__file__).resolve().parents[1] / "scripts/research_dashboard.py")).run()
     assert not app.exception and app.main.checkbox(key="positive_runs_only").value
-    assert not app.sidebar.checkbox
+    assert not any(control.key == "positive_runs_only" for control in app.sidebar.checkbox)
     assert app.dataframe[0].value["Nombre"].tolist() == ["Visible"]
     assert app.dataframe[0].value["Runs"].tolist() == [1]
     assert app.dataframe[0].value["Última ejecución UTC"].tolist() == ["2025-05-01T09:45:00+00:00"]

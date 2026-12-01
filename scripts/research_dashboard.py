@@ -12,6 +12,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
+from quant_trading.research import mes_local_extrema, mes_ml_feature_engine
 from quant_trading.research.catalog import Catalog, DECISIONS
 from quant_trading.research.dashboard_data import (
     NY, candle_session, candle_window, comparison_differences, integrity_messages, missing_candles, ml_indicator_values,
@@ -28,9 +29,11 @@ from quant_trading.research.mes_macd_mtf import VALUE_BREAKOUT_MULTI_ENTRY as MA
 from quant_trading.research.mes_macd_mtf import VALUE_BREAKOUT_MOMENTUM as MACD_BREAKOUT_MOMENTUM
 from quant_trading.research.mes_macd_mtf import VALUE_BREAKOUT_ENTRY_STOP as MACD_BREAKOUT_ENTRY_STOP
 from quant_trading.research.mes_macd_mtf import VALUE_BREAKOUT_TOUCH_STOP as MACD_BREAKOUT_TOUCH_STOP
+from quant_trading.research.mes_ml_multiclass import FEATURE_STUDY_REFERENCES as ML_FEATURE_STUDY_REFERENCES
 from quant_trading.research.mes_var import STRATEGY as VAR
 from quant_trading.research.mes_var_experiments import VARIANTS as VAR_ABLATIONS
 from quant_trading.research.mes_var_level_stop import STRATEGY as VAR_LEVEL_STOP
+from quant_trading.research.run_mes_local_extrema_study import read_study, study_path
 from quant_trading.research.volume_profile import expand_value_area, uniform_histogram
 
 METRICS = {
@@ -41,6 +44,13 @@ METRICS = {
     "modeled_slippage_usd": "Slippage modelado", "ending_equity_usd": "Capital final",
 }
 BLUE, GREEN, RED = "#3564da", "#07816f", "#c64857"
+TARGET_MARKERS = {1: ("arrow-up", GREEN), -1: ("arrow-down", RED)}
+TARGET_MARKER_SIZE = 15
+TARGET_VIEWS = ("Todas", "Iniciales", "Conservadas", "Eliminadas")
+TRAVEL_DESCRIPTIONS = {
+    "kept": "Conservada", "low_travel": "Eliminada · Poco recorrido",
+    "incomplete_window": "Sin evaluar · Ventana incompleta", "atr_unavailable": "Sin evaluar · ATR no disponible",
+}
 ML_CLASSIFIER = "MES-ML-CLASSIFIER-001"
 ML_COMBINED = f"{ML_CLASSIFIER}-COMBINED"
 ML_COMBINED_FEATURE = f"{ML_COMBINED}-FEATURE"
@@ -49,11 +59,21 @@ ML_NET_PNL_FULL_SESSION = f"{ML_NET_PNL}-FULL-SESSION"
 ML_NET_PNL_TRAILING_STOP = f"{ML_NET_PNL_FULL_SESSION}-TRAILING-STOP"
 ML_MULTICLASS_2R = "MES-ML-CLASSIFIER-001-MULTICLASS-2R"
 ML_MULTICLASS_2R_MULTI_ENTRY = f"{ML_MULTICLASS_2R}-MULTI-ENTRY"
+ML_MULTICLASS_2R_EXECUTION_AUDIT = f"{ML_MULTICLASS_2R}-EXECUTION-5M1M"
 ML_MULTICLASS_2R_BALANCED = f"{ML_MULTICLASS_2R_MULTI_ENTRY}-BALANCED"
 ML_MULTICLASS_2R_CONTEXT = f"{ML_MULTICLASS_2R_BALANCED}-CONTEXT"
+ML_CAPPED_PROFILE = f"{ML_MULTICLASS_2R_BALANCED}-MACD-ATR-RSI14-PROFILE-DISTANCES-STOP-CAP12"
+ML_CAPPED_PROFILE_SELECTED = f"{ML_CAPPED_PROFILE}-FEATURE-SELECTION"
+ML_EXTREMA = "MES-ML-CLASSIFIER-001-EXTREMA-NET-PNL"
+ML_VOLUME_DELTA = "MES-ML-EXTREMA-VOLUME-DELTA-001"
+ML_VOLUME_DELTA_RISK15 = f"{ML_VOLUME_DELTA}-RISK15"
+ML_VOLUME_DELTA_ATR1_H5 = f"{ML_VOLUME_DELTA}-ATR1-H5"
 ML_EXPERIMENTS = {ML_CLASSIFIER, ML_COMBINED, ML_COMBINED_FEATURE, ML_NET_PNL, ML_NET_PNL_FULL_SESSION,
                   ML_NET_PNL_TRAILING_STOP, ML_MULTICLASS_2R, ML_MULTICLASS_2R_MULTI_ENTRY, ML_MULTICLASS_2R_BALANCED,
-                  ML_MULTICLASS_2R_CONTEXT}
+                  ML_MULTICLASS_2R_CONTEXT, ML_MULTICLASS_2R_EXECUTION_AUDIT, ML_CAPPED_PROFILE,
+                  ML_CAPPED_PROFILE_SELECTED, ML_EXTREMA, ML_VOLUME_DELTA, ML_VOLUME_DELTA_RISK15, ML_VOLUME_DELTA_ATR1_H5,
+                  *ML_FEATURE_STUDY_REFERENCES}
+ML_EXPERIMENTS.update(mes_ml_feature_engine.experiment_name(group) for group in mes_ml_feature_engine.GROUPS)
 VAR_EXPERIMENTS = {VAR, VAR_LEVEL_STOP, *(spec.name for spec in VAR_ABLATIONS.values())}
 MACD_VALUE_EXPERIMENTS = {
     MACD_VALUE, MACD_VALUE_AUDIT, MACD_VALUE_BREAKOUT, MACD_BREAKOUT_MOMENTUM,
@@ -131,6 +151,15 @@ def run_label(run):
         ticks = run_slippage_ticks(config)
         cadence = run_timeframe(config)
         period = f"{cadence} · {ticks} {'tick' if ticks == 1 else 'ticks'}/lado · {period}"
+    if config.get("experiment") == mes_local_extrema.STRATEGY and rules.get("risk_points"):
+        limit = f"{rules['risk_points'][1]:g}".replace(".", ",")
+        period += f" · riesgo máx. {limit} pt"
+    if rules.get("concurrent_independent_positions"):
+        period += " · concurrentes · sin filtro de riesgo"
+        if rules.get("directional_entry_filters"):
+            period += " · filtros LONG/SHORT"
+        if config.get("feature_control_id"):
+            period += f" · {len(rules['feature_columns'])} variables"
     return f"{run['name']} · {period} · {run['id'][:10]}"
 
 
@@ -161,10 +190,14 @@ def filter_explorer_runs(runs):
     period = period_col.selectbox(
         "Periodo", [None, *periods], format_func=lambda value: value or "Todos", key="explorer_period",
     )
+    groups = sorted({group for run in runs if (group := run["config"].get("rules", {}).get("feature_group"))})
+    feature_group = st.selectbox("Grupo de variables", [None, *groups], format_func=lambda value: value or "Todos",
+                                 key="explorer_feature_group") if groups else None
     return [run for run in runs
             if (timeframe is None or run_timeframe(run["config"]) == timeframe)
             and (slippage is None or run_slippage_ticks(run["config"]) == slippage)
-            and (period is None or run_period(run["config"]) == period)]
+            and (period is None or run_period(run["config"]) == period)
+            and (feature_group is None or run["config"].get("rules", {}).get("feature_group") == feature_group)]
 
 
 def explorer(catalog, experiments, matching_runs, visible_runs, empty_message):
@@ -191,6 +224,7 @@ def explorer(catalog, experiments, matching_runs, visible_runs, empty_message):
                 except (ValueError, sqlite3.IntegrityError) as error:
                     st.error(str(error))
     if not experiments:
+        st.info("Aún no hay experimentos en esta vista. Puedes crear una hipótesis arriba.")
         return None
     runs_by_experiment = defaultdict(list)
     for run in visible_runs:
@@ -376,29 +410,114 @@ def summary(run):
             st.json(metrics["diagnostics"])
     if run["status"] != "failed":
         equity_charts([run])
+    if concurrent := metrics.get("concurrent"):
+        with st.expander("Posiciones concurrentes"):
+            st.caption(f"{concurrent['filled']} de {concurrent['signals']} señales ejecutadas. "
+                       f"Máximo simultáneo de {concurrent['max_contracts']} contratos MES.")
+            st.metric("Máximo riesgo inicial agregado", f"{concurrent['max_open_initial_risk_usd']:,.2f} USD")
+            st.dataframe(pd.DataFrame.from_dict(concurrent["pnl_by_control_status"], orient="index"),
+                         width="stretch")
+    if comparison := metrics.get("directional_filter_comparison"):
+        with st.expander("Comparación de filtros LONG/SHORT"):
+            st.caption(f"Control {comparison['control_id'][:10]} · Eliminadas {comparison['removed_losers']} "
+                       f"perdedoras y {comparison['removed_winners']} ganadoras.")
+            keys = ("trades", "net_profit_usd", "profit_factor", "max_drawdown_usd")
+            st.dataframe(pd.DataFrame([
+                {"Métrica": METRICS[key], "Concurrente original": render_value(key, comparison["baseline"][key]),
+                 "Con filtros LONG/SHORT": render_value(key, metrics[key])} for key in keys
+            ]), hide_index=True, width="stretch")
+    if comparison := metrics.get("feature_comparison"):
+        with st.expander("Comparación del modelo de 9 y 12 variables"):
+            control = concurrent["baseline"]
+            keys = ("trades", "net_profit_usd", "profit_factor", "max_drawdown_usd")
+            st.caption(f"Control {comparison['control_id'][:10]}")
+            st.dataframe(pd.DataFrame([
+                {"Métrica": METRICS[key], "9 variables": render_value(key, control[key]),
+                 "12 variables": render_value(key, metrics[key])} for key in keys
+            ]), hide_index=True, width="stretch")
+            st.dataframe(pd.DataFrame.from_dict(comparison["trade_overlap"], orient="index"), width="stretch")
+    if comparison := metrics.get("paired_risk_comparison"):
+        with st.expander("Comparación con el límite de 12 puntos"):
+            st.caption(f"Ejecución de control {comparison['control_id'][:10]}")
+            keys = ("trades", "net_profit_usd", "profit_factor", "max_drawdown_usd", "win_rate", "expectancy_usd")
+            st.dataframe(pd.DataFrame([
+                {"Métrica": METRICS[key], "12 puntos": render_value(key, comparison["baseline"][key]),
+                 "16,50 puntos": render_value(key, metrics[key])} for key in keys
+            ]), hide_index=True, width="stretch")
+            if config["period"] == "exploración":
+                subset = comparison["excluding_design_session"]
+                st.caption(f"Marzo se usa como diagnóstico. Sin el 3 de marzo, la diferencia de P&L es "
+                           f"{subset['delta_usd']:+.2f} USD en {subset['sessions']} sesiones emparejadas.")
     if config.get("experiment") == "MES-FVAB-002-F1" and run["status"] == "completed":
         structural_signals(run)
     if config.get("experiment") in VAR_EXPERIMENTS and run["status"] == "completed":
         var_summary(run)
     if (config.get("experiment") in MACD_EXPERIMENTS or has_value_entry_filter(config)) and run["status"] == "completed":
         macd_summary(run)
-    if config.get("experiment") in ML_EXPERIMENTS and run["status"] == "completed":
+    if is_ml_run(config) and run["status"] == "completed":
         ml_summary(run)
+
+
+def is_ml_run(config):
+    if config.get("holdout_2026"):
+        return False
+    return (config.get("experiment") in ML_EXPERIMENTS
+            or config.get("rules", {}).get("feature_study") == "MES-ML-FEATURE-STUDY-001")
+
+
+def ml_feature_study_summary(report):
+    aggregates = {
+        "F1 macro": "macro_f1", "F1 ponderado": "weighted_f1", "Accuracy": "accuracy",
+        "Balanced accuracy": "balanced_accuracy", "Precisión direccional": "directional_precision",
+        "Aciertos direccionales": "directional_correct", "Errores direccionales": "directional_incorrect",
+        "Log loss": "log_loss", "Brier multiclase": "brier_multiclass",
+    }
+    arms = (("LightGBM", report["model"]), ("Siempre FLAT", report["always_flat"]))
+    st.dataframe(pd.DataFrame([{"Modelo": name, **{label: scores[key] for label, key in aggregates.items()}}
+                              for name, scores in arms]), hide_index=True, width="stretch")
+    with st.expander("Clases, probabilidades y errores direccionales"):
+        st.dataframe(pd.DataFrame([
+            {"Modelo": name, "Clase": side, "Predicciones": scores["predictions"][side],
+             "Precisión": metrics["precision"], "Recall": metrics["recall"], "F1": metrics["f1-score"],
+             "Soporte": metrics["support"], "AUC ROC": scores["roc_auc_ovr"][side],
+             "Average precision": scores["average_precision_ovr"][side]}
+            for name, scores in arms for side, metrics in scores["per_class"].items()
+        ]), hide_index=True, width="stretch")
+        errors = {"long_instead_of_short": "LONG en vez de SHORT", "short_instead_of_long": "SHORT en vez de LONG",
+                  "direction_instead_of_flat": "LONG/SHORT en vez de FLAT",
+                  "flat_instead_of_direction": "FLAT en vez de LONG/SHORT"}
+        st.dataframe(pd.DataFrame([{"Modelo": name, **{label: scores["errors"][key] for key, label in errors.items()}}
+                                  for name, scores in arms]), hide_index=True, width="stretch")
+        classes = ("SHORT", "FLAT", "LONG")
+        st.markdown("**Matriz de confusión · Siempre FLAT**")
+        st.dataframe(pd.DataFrame(report["always_flat"]["confusion_matrix"], index=[f"Real {c}" for c in classes],
+                                  columns=[f"Decisión {c}" for c in classes]), width="stretch")
 
 
 def ml_summary(run):
     metrics = run["metrics"]
     st.subheader("Clasificación LightGBM")
+    rules = run["config"]["rules"]
+    if group := rules.get("feature_group"):
+        with st.expander(f"Variables del grupo {group}"):
+            st.caption(f"FeatureEngine {rules['feature_version']} · orden de entrenamiento e inferencia")
+            st.table(pd.DataFrame({"Variable": rules["feature_columns"]}))
     reports = metrics["classification"]
     names = {"training": "Entrenamiento · 2019–2022", "validation": "Validación temporal · 2023",
-             "diagnostic": "Diagnóstico exploratorio · 2024–2025"}
-    selection = st.selectbox("Partición de clasificación", list(reports), format_func=names.get, key="ml_partition")
+             "diagnostic": "Diagnóstico exploratorio · 2024–2025", "retrospective_2026": "Retrospectivo · 2026"}
+    phases = list(reports)
+    initial = phases.index("validation") if rules.get("feature_study") == "MES-ML-FEATURE-STUDY-001" else 0
+    selection = st.selectbox("Partición de clasificación", phases, index=initial,
+                             format_func=names.get, key="ml_partition")
     report = reports[selection]
     st.caption(f"Velas evaluadas · {report['rows_scored']:,} · Con etiqueta evaluable · {report['rows_labelable']:,}")
+    if study := report.get("predictive_study"):
+        ml_feature_study_summary(study)
     if "multiclass" in report:
         classes = ("SHORT", "FLAT", "LONG")
         results = report["multiclass"]
-        st.metric("Umbral de confianza", f"{metrics['confidence_selection']['threshold']:.0%}")
+        confidence = metrics.get("confidence_selection", {}).get("threshold", rules.get("confidence_threshold"))
+        st.metric("Umbral de confianza", f"{confidence:.0%}" if confidence is not None else "—")
         st.caption(f"{results['below_threshold']:,} predicciones direccionales por debajo del umbral en la partición")
         st.dataframe(pd.DataFrame(results["confusion_matrix"], index=[f"Real {c}" for c in classes],
                                   columns=[f"Decisión {c}" for c in classes]), width="stretch")
@@ -439,6 +558,14 @@ def ml_summary(run):
                  "events": report["label_events"], "boundaries": report["boundary_sensitivity"],
                  "opposite_targets": {side: report[side]["positive_with_opposite_target"] for side in ("long", "short")},
                  "without_matching_target": {side: report[side]["positive_without_matching_target"] for side in ("long", "short")}})
+        if "extrema_outcomes" in report:
+            st.dataframe(pd.DataFrame(report["extrema_outcomes"]).rename(columns={"1": "LONG", "-1": "SHORT"}),
+                         width="stretch")
+        if "extrema_candidates" in report:
+            counts = pd.DataFrame(report["extrema_candidates"]).T.rename(
+                index=str.upper, columns={"initial": "Iniciales", "kept": "Conservados", "removed": "Eliminados"},
+            )
+            st.dataframe(counts, width="stretch")
     with st.expander("Evolución mensual de las predicciones de esta ejecución"):
         predictions = read_macd_indicator(run).dropna(subset=["decision"]).copy()
         predictions["Mes NY"] = predictions.available_utc.dt.tz_convert(NY).dt.strftime("%Y-%m")
@@ -457,20 +584,77 @@ def ml_summary(run):
         ML_NET_PNL_TRAILING_STOP: ("NET-PNL de sesión ampliada", "NET-PNL con trailing stop"),
         ML_MULTICLASS_2R: ("Dos clasificadores con trailing stop", "Clasificador único con objetivo 2R"),
         ML_MULTICLASS_2R_MULTI_ENTRY: ("MULTICLASS-2R con una entrada por sesión", "MULTICLASS-2R con reentradas"),
+        ML_MULTICLASS_2R_EXECUTION_AUDIT: ("MULTICLASS-2R, ejecución 5m", "MULTICLASS-2R, ejecución 1m"),
         ML_MULTICLASS_2R_BALANCED: ("MULTICLASS-2R con reentradas original", "Reentradas con clases balanceadas"),
         ML_MULTICLASS_2R_CONTEXT: ("Balanceado con 3 variables", "Balanceado con MACD/ATR y RSI14 (5 variables)"),
+        ML_CAPPED_PROFILE: ("PROFILE-DISTANCES original", "PROFILE-DISTANCES con stop limitado"),
+        ML_CAPPED_PROFILE_SELECTED: ("Stop limitado con todas las variables", "Stop limitado con variables seleccionadas"),
+        ML_EXTREMA: ("PROFILE-DISTANCES original", "Extremos locales con filtro de P&L neto"),
     }.get(experiment, ("MACD-BASE", "LightGBM"))
-    st.subheader(f"Resultados de trading frente a {control}")
+    if experiment in ML_FEATURE_STUDY_REFERENCES:
+        study_prefix = f"{ML_MULTICLASS_2R_BALANCED}-"
+        control = ML_FEATURE_STUDY_REFERENCES[experiment].removeprefix(study_prefix)
+        variant = experiment.removeprefix(study_prefix)
+    if rules.get("feature_group"):
+        variant = f"LightGBM · {rules['feature_group']}"
+    if experiment == ML_VOLUME_DELTA_RISK15:
+        control, variant = "VOLUME-DELTA · límite de 12 puntos", "VOLUME-DELTA · límite de 15 puntos"
+    if experiment == ML_VOLUME_DELTA_ATR1_H5:
+        control, variant = "VOLUME-DELTA · límite de 12 puntos", "VOLUME-DELTA · 1 ATR y etiquetas de cinco velas"
+    if rules.get("feature_study") == "MES-ML-FEATURE-STUDY-001":
+        control = "ALL archivado" if rules.get("feature_group") == "ABLATION" else "PROFILE-DISTANCES archivada"
+    if rules.get("position_model") == "independent stops and targets per entry":
+        control = "ALL original · 1 posición · 1 MES"
+        variant = f"ALL · {rules['max_concurrent_positions']} posiciones · {run['config']['assumptions']['contracts']} MES"
+        if rules.get("threshold_comparison"):
+            control = "ALL · umbral anterior · mismo tamaño y concurrencia"
+            variant = f"ALL · umbral {rules['confidence_threshold']:.2f}"
+        if rules.get("execution_rule_comparison"):
+            control = "ALL · reglas anteriores · mismo tamaño y concurrencia"
+            variant = "ALL · filtro y salidas del experimento"
+    if rules.get("common_exit_comparison"):
+        control = "Versión archivada"
+        variant = f"Gestión común · {rules['hours_scenario']}"
     keys = ("net_profit_usd", "profit_factor", "max_drawdown_usd", "trades", "win_rate", "expectancy_usd")
+    comparisons = [(variant, metrics)]
+    paired = metrics.get("paired_comparison")
+    if paired:
+        st.subheader(f"Resultados de trading frente a {control}")
+        comparisons.insert(0, (control, metrics["control_metrics"]))
+    else:
+        st.subheader("Resultados de trading")
+    if "value_breakout_benchmark" in metrics:
+        comparisons.append(("VALUE-BREAKOUT, señales 5m y ejecución 1m", metrics["value_breakout_benchmark"]))
     st.dataframe(pd.DataFrame([{"Estrategia": label, **{METRICS[k]: arm[k] for k in keys}}
-                               for label, arm in ((control, metrics["control_metrics"]), (variant, metrics))]),
+                               for label, arm in comparisons]),
                  hide_index=True, width="stretch")
-    st.caption(f"Control emparejado · {metrics['paired_comparison']['control_id'][:10]} · "
-               f"{metrics['directional_signals']:,} señales direccionales y {metrics['accepted_entries']:,} entradas")
+    if paired:
+        st.caption(f"Control emparejado · {paired['control_id'][:10]} · "
+                   f"{metrics['directional_signals']:,} señales direccionales y {metrics['accepted_entries']:,} entradas")
+    elif control_id := run["config"].get("control_run_id"):
+        st.caption(f"Mejor P&L de referencia VOLUME para el periodo y coste · {control_id[:10]}")
     if combined:
         st.metric("Señales rechazadas por el indicador combinado", metrics["entry_decisions"].get("combined_indicator_filter", 0))
     if "trailing_stop" in metrics:
         st.metric("Operaciones con más de un ajuste", metrics["trailing_stop"]["trades_with_multiple_adjustments"])
+    if "execution_changes" in metrics:
+        with st.expander("Cambios por resolución de ejecución"):
+            st.json(metrics["execution_changes"])
+    if "feature_selection" in metrics:
+        study = metrics["feature_selection"]
+        with st.expander("Selección de variables en 2021 y 2022"):
+            st.write(f"Conjunto elegido · {study['selected']}")
+            ranking = pd.DataFrame(study["candidates"])
+            columns = ["macro_f1", "accuracy", "balanced_accuracy", "directional_precision"] if experiment == ML_EXTREMA else [
+                "net_usd", "max_fold_drawdown_usd",
+            ]
+            st.dataframe(ranking[["feature_set", "columns", *columns]], hide_index=True, width="stretch")
+    if "label_audit" in metrics:
+        with st.expander("Auditoría de etiquetas por extremos"):
+            audit = metrics["label_audit"]
+            st.write(f"{audit['eligible_sessions']} sesiones elegibles · "
+                     f"{audit['sessions_with_targets']} sesiones con etiquetas direccionales")
+            st.dataframe(pd.DataFrame(audit["outcomes"]).fillna(0).astype(int), width="stretch")
     if experiment == ML_MULTICLASS_2R_MULTI_ENTRY:
         (additional, maximum) = st.columns(2)
         additional.metric("Entradas adicionales", metrics["additional_entries"]["additional_trades"])
@@ -479,7 +663,7 @@ def ml_summary(run):
         st.json({"decisions": metrics["entry_decisions"], "top_winners_usd": metrics["top_winners_usd"],
                  "pnl_distribution_usd": metrics["pnl_distribution_usd"],
                  "duration_minutes": metrics["duration_distribution_minutes"],
-                 "uncertainty": metrics["paired_comparison"]["uncertainty"],
+                 "uncertainty": paired["uncertainty"] if paired else metrics.get("expectancy_uncertainty"),
                  "direction": metrics["breakdowns"].get("direction", {}),
                  "year": metrics["breakdowns"].get("year", {})})
         if metrics["monthly"]:
@@ -763,8 +947,26 @@ def ml_feature_details(row, features):
     details = []
     for name in features:
         value = getattr(row, name, None)
-        details.append(f"{name}: {value:.8g}" if pd.notna(value) else f"{name}: no disponible")
+        if name == "volume_delta":
+            delta = f"{value:+,.0f} contratos" if pd.notna(value) else "no disponible"
+            details.append(f"Delta estimado: {delta}")
+        else:
+            details.append(f"{name}: {value:.8g}" if pd.notna(value) else f"{name}: no disponible")
     return details
+
+
+def candle_volume_delta(bars):
+    archived = bars.get("volume_delta")
+    if archived is not None and archived.notna().all():
+        return archived
+    calculate = getattr(mes_ml_feature_engine, "estimated_volume_delta", None)
+    if calculate is None:
+        # A Streamlit rerun can keep an earlier import of the feature engine.
+        direction = bars.close.gt(bars.open).astype(int) - bars.close.lt(bars.open).astype(int)
+        estimated = (bars.volume * direction).rename("volume_delta")
+    else:
+        estimated = calculate(bars)
+    return estimated if archived is None else archived.fillna(estimated)
 
 
 def minute_candle_figure(bars, *, macd_panel=False, price_minutes=1, ml_panels=False, feature_columns=None):
@@ -807,8 +1009,7 @@ def minute_candle_figure(bars, *, macd_panel=False, price_minutes=1, ml_panels=F
     figure.add_scatter(x=hover_x, y=hover_y, text=hover_text, mode="markers",
                        marker=dict(size=10, opacity=0), showlegend=False,
                        hovertemplate="%{x|%H:%M} NY<br>%{text}<extra></extra>")
-    direction = bars.close.gt(bars.open).astype(int) - bars.close.lt(bars.open).astype(int)
-    delta = bars.volume * direction
+    delta = candle_volume_delta(bars)
     figure.add_bar(
         x=times, y=delta.tolist(), customdata=bars.volume.tolist(), width=36_000 * price_minutes,
         name="Delta estimado", showlegend=False,
@@ -831,6 +1032,162 @@ def show_candle_chart(figure, height=650, *, selection_key=None):
     return chart(figure, height, "Puntos de índice", selection_key=selection_key)
 
 
+def candle_marker_gap(bars):
+    return max(.50, .035 * (bars.high.max() - bars.low.min()))
+
+
+def travel_target_candidates(bars):
+    candidates = bars.loc[bars.target.isin([1, -1])].copy()
+    if "travel_status" not in candidates:
+        return candidates
+    details = []
+    for row in candidates.itertuples():
+        side = "LONG" if row.target == 1 else "SHORT"
+        description = f"{side} · {TRAVEL_DESCRIPTIONS.get(row.travel_status, 'Sin evaluar')}"
+        if pd.notna(row.travel_net_atr):
+            description += f"<br>Recorrido neto: {row.travel_net_points:.2f} pt ({row.travel_net_atr:.2f} ATR)"
+        details.append(description)
+    return candidates.assign(available_utc=candidates.index, target_detail=details,
+                             target_kept=candidates.travel_status.eq("kept").fillna(False))
+
+
+def add_target_filter_markers(figure, bars, candidates, display):
+    gap = candle_marker_gap(bars)
+
+    def add_layer(points, label, symbol, color, size, distance):
+        if points.empty:
+            return
+        anchor = points.low.where(points.target.eq(1), points.high)
+        detail = "target_detail" in points
+        custom = list(zip(points.available_utc.astype(str), points.target_detail, strict=True)) if detail else None
+        hover = "%{x|%H:%M} NY" + ("<br>%{customdata[1]}" if detail else "") + "<extra>%{fullData.name}</extra>"
+        figure.add_scatter(
+            x=ny_axis(points.bar_open_utc), y=anchor - distance * gap * points.target.astype(float),
+            name=label, mode="markers", marker=dict(symbol=symbol, color=color, size=size),
+            customdata=custom, hovertemplate=hover, row=1, col=1,
+        )
+
+    if display in ("Todas", "Iniciales"):
+        for side, (symbol, color) in TARGET_MARKERS.items():
+            direction = "LONG" if side == 1 else "SHORT"
+            add_layer(candidates.loc[candidates.target.eq(side)], f"Iniciales · {direction}",
+                      symbol, color, TARGET_MARKER_SIZE, 1)
+    if "target_kept" not in candidates:
+        return
+    kept = candidates.target_kept
+    for label, selected, symbol, color in (("Conservadas", kept, "circle", BLUE),
+                                          ("Eliminadas", ~kept, "x", "#b45309")):
+        if display in ("Todas", label):
+            add_layer(candidates.loc[selected], label, symbol, color, 9, 2.25)
+
+
+def add_local_extrema_markers(figure, bars, display):
+    add_target_filter_markers(figure, bars, travel_target_candidates(bars), display)
+
+
+def local_extrema_view(catalog, include_archived):
+    st.header("Etiquetas de máximos y mínimos locales")
+    experiment = next((row for row in catalog.experiments(include_archived=include_archived)
+                       if row["name"] == mes_local_extrema.STRATEGY), None)
+    if experiment is None:
+        st.info("Aún no hay etiquetas de extremos para revisar.")
+        return
+    folder = mes_local_extrema.bundle_path(catalog, experiment["id"])
+    if not (folder / "manifest.json").is_file():
+        st.info("El etiquetado de este experimento está pendiente.")
+        return
+    config, bars, sessions = mes_local_extrema.read_review(catalog, experiment["id"])
+    st.caption(f"{experiment['name']} · Velas de {config['timeframe']} minutos · Etiquetado retrospectivo")
+    counts = sessions.loc[sessions.issue.isna()].groupby("partition").agg(
+        sesiones=("date", "size"), LONG=("long", "sum"), SHORT=("short", "sum"), FLAT=("flat", "sum"),
+        ambiguas=("ambiguous", "sum"), bordes=("block_edge", "sum"),
+    )
+    periods = pd.DataFrame.from_dict(config["partitions"], orient="index", columns=["Inicio", "Fin exclusivo"])
+    counts = counts.astype("Int64")
+    st.dataframe(periods.join(counts).rename_axis("Partición"), width="stretch")
+    st.caption("El tramo de test queda reservado. Los extremos visibles se identifican con información posterior de la sesión.")
+    propagated = (mes_local_extrema.travel_path(catalog, experiment["id"], propagate=True) / "manifest.json").is_file()
+    base_filtered = (mes_local_extrema.travel_path(catalog, experiment["id"]) / "manifest.json").is_file()
+    propagate = False
+    if propagated:
+        modes = ["Con propagación ±2 velas"]
+        if base_filtered:
+            modes.append("Solo pivotes")
+        propagate = st.selectbox("Etiquetado", modes) == modes[0]
+    travel_enabled = propagate or base_filtered
+    if travel_enabled:
+        bars, travel_counts = mes_local_extrema.read_travel(catalog, experiment["id"], propagate=propagate)
+        travel_counts["eliminated"] = travel_counts.before - travel_counts.after
+        st.subheader("Etiquetas antes y después del filtro")
+        st.caption(f"Recorrido neto mínimo de 1 ATR14 en {mes_local_extrema.TRAVEL_WINDOW} velas desde la apertura siguiente, con 2 ticks "
+                   "y 0,75 USD por lado. Las eliminadas incluyen las que quedaron sin evaluar.")
+        columns = {"partition": "Partición", "direction": "Dirección"}
+        if propagate:
+            columns.update(original="Pivotes originales", added="Añadidas por propagación")
+        columns.update(before="Iniciales", after="Conservadas", eliminated="Eliminadas",
+                       low_travel="Poco recorrido", unavailable="Sin evaluar")
+        if propagate:
+            columns["added_kept"] = "Propagadas conservadas"
+        st.dataframe(travel_counts[list(columns)].rename(columns=columns), hide_index=True, width="stretch")
+    partition = st.selectbox("Partición", config["review_partitions"])
+    available = bars.loc[bars.partition.eq(partition)]
+    session = st.selectbox("Sesión", available.session.unique().tolist(), key=f"extrema_session_{partition}")
+    shown = available.loc[available.session.eq(session)].copy()
+    travel_display = "Iniciales"
+    if travel_enabled:
+        travel_display = st.radio("Etiquetas en el gráfico", TARGET_VIEWS, horizontal=True)
+        shown["travel_description"] = shown.travel_status.map(TRAVEL_DESCRIPTIONS)
+    figure = minute_candle_figure(shown.rename(columns={"bar_open_utc": "bar_start_utc"}), price_minutes=config["timeframe"])
+    add_local_extrema_markers(figure, shown, travel_display)
+    show_candle_chart(figure)
+    points = shown.loc[shown.label_status.isin(["long", "short", "ambiguous", "propagation_conflict"])].copy()
+    points["Vela NY"] = points.bar_open_utc.dt.tz_convert(NY).dt.strftime("%H:%M")
+    points["Etiqueta"] = points.label_status.map({"long": "LONG", "short": "SHORT", "ambiguous": "Ambigua",
+                                                  "propagation_conflict": "Solapamiento LONG/SHORT"})
+    columns = {"Vela NY": "Vela NY", "Etiqueta": "Etiqueta", "low": "Mínimo", "high": "Máximo",
+               "long_prominence": "Prominencia LONG", "short_prominence": "Prominencia SHORT"}
+    if travel_enabled:
+        columns.update(travel_description="Filtro", travel_entry="Apertura siguiente", travel_gross_points="Recorrido bruto (pt)",
+                       pivot_atr="ATR14 (pt)", travel_net_points="Recorrido neto (pt)", travel_net_atr="Recorrido neto (ATR)")
+    if propagate:
+        points["pivot_ny"] = (points.pivot_available_utc.dt.tz_convert(NY)
+                              - pd.Timedelta(minutes=config["timeframe"])).dt.strftime("%H:%M")
+        columns.update(pivot_ny="Vela pivote NY", pivot_offset_bars="Desfase (velas)")
+    st.dataframe(points[list(columns)].rename(columns=columns), hide_index=True, width="stretch")
+    with st.expander("Cobertura por sesión"):
+        st.dataframe(sessions.loc[sessions.partition.eq(partition)].drop(columns="partition"),
+                     hide_index=True, width="stretch")
+    if (study_path(catalog, experiment["id"]) / "manifest.json").is_file():
+        with st.expander("Clasificadores · etiquetas filtradas"):
+            resample_ready = (study_path(catalog, experiment["id"], resample=True) / "manifest.json").is_file()
+            resample = resample_ready and st.selectbox(
+                "Balanceo de clases", ("Sobremuestreo", "Pesos por clase"),
+            ) == "Sobremuestreo"
+            report, ranking = read_study(catalog, experiment["id"], resample=resample)
+            winner = report["winner"]
+            st.write(f"Mejor F1 macro en validación · {winner['subset']}")
+            st.caption(f"{report['block_combinations']} combinaciones de bloques y una referencia histórica. "
+                       f"Accuracy de predecir siempre FLAT · {report['flat_baseline']['accuracy']:.1%}.")
+            for col, label, key in zip(
+                st.columns(3), ("F1 macro", "Accuracy", "Precisión direccional"),
+                ("macro_f1", "accuracy", "directional_precision"), strict=True,
+            ):
+                col.metric(label, f"{winner[key]:.2%}")
+            if resample:
+                comparison = report["weighted_comparison"]
+                total = report["resampling"]["training_rows"]
+                st.caption(f"Sobremuestreo en entrenamiento · {total:,} filas, incluidas repeticiones. "
+                           f"Validación común a los dos métodos. "
+                           f"F1 macro del mejor modelo con pesos · {comparison['winner']['macro_f1']:.3f}.")
+            cols = {"rank": "Puesto", "subset": "Conjunto", "features": "Variables", "macro_f1": "F1 macro",
+                    "accuracy": "Accuracy", "balanced_accuracy": "Accuracy equilibrada",
+                    "directional_precision": "Precisión direccional", "coverage": "Cobertura",
+                    "long_precision": "Precisión LONG", "short_precision": "Precisión SHORT",
+                    "long_recall": "Recall LONG", "short_recall": "Recall SHORT",
+                    "long_signals": "Señales LONG", "short_signals": "Señales SHORT"}
+            st.dataframe(ranking[list(cols)].rename(columns=cols), hide_index=True, width="stretch")
+
+
 def trade_fill_markers(figure, trades, *, directional, entry_sides=(1, -1), exits=True):
     entries = ((trades[trades.direction.eq(1)], "Entrada LONG", "triangle-up", GREEN),
                (trades[trades.direction.eq(-1)], "Entrada SHORT", "triangle-down", RED)) if directional else (
@@ -838,7 +1195,8 @@ def trade_fill_markers(figure, trades, *, directional, entry_sides=(1, -1), exit
     for (group, label, symbol, color), side in zip(entries, (1, -1)):
         if not group.empty and side in entry_sides:
             figure.add_scatter(x=ny_axis(group.entry_utc), y=group.entry.tolist(), name=label, mode="markers",
-                               marker=dict(size=10, symbol=symbol, color=color), row=1, col=1,
+                               marker=dict(size=18, symbol=symbol, color=color, line=dict(color="white", width=1.5)),
+                               row=1, col=1,
                                hovertemplate="%{x|%H:%M} NY<br>Fill %{y:.2f}<extra>%{fullData.name}</extra>")
     if exits and not trades.empty:
         figure.add_scatter(x=ny_axis(trades.exit_utc), y=trades.exit.tolist(), name="Fill de salida", mode="markers",
@@ -885,6 +1243,7 @@ def rejection_reason(status, direction):
         "entry_risk": "Riesgo inicial fuera del rango permitido",
         "atr_warmup": "ATR aún no disponible",
         "missing_entry_bar": "Vela de ejecución no disponible",
+        "incomplete_label_window": "Hueco durante la ventana de etiquetado",
         "histogram_filter": "Color del histograma fuera del filtro",
         "zero_line_filter": "MACD en el lado incorrecto de la línea cero",
     }.get(status, status)
@@ -989,15 +1348,26 @@ def ml_target_details(row, side, events, rules, features, visual_threshold):
     label_rules = rules.get("label_rules", {})
     criterion = label_rules.get("positive")
     strict_2r = criterion == "target_touch at 2R and net_usd > 0"
+    swing_travel = label_rules.get("method") == "local_extrema_travel"
     details = ["Etiqueta retrospectiva; operación hipotética independiente"]
-    if strict_2r:
+    if swing_travel:
+        details = [f"Extremos locales con propagación ±2 velas y al menos "
+                   f"{label_rules['min_net_travel_atr']:g} ATR de recorrido neto en {label_rules['window_bars']} velas."]
+    elif strict_2r:
         details += ["Criterio: alcanzar el take-profit de 2R y P&L neto positivo",
                     "Umbral de etiqueta: 2R y P&L neto &gt; 0 USD"]
     elif criterion == "net_usd > 0":
         details += ["Criterio: operación hipotética rentable", "Umbral de etiqueta: P&L neto &gt; 0 USD"]
+        if holding := label_rules.get("holding_bars"):
+            details.append(f"Horizonte: {holding} velas completas, con stop y cierre de sesión activos")
     else:
         details.append("Criterio: etiqueta retrospectiva archivada; regla detallada no disponible en esta ejecución")
     event = events.get((row.available_utc, side))
+    if event and event.get("label_status") in ("labeled_close", "labeled_wick"):
+        shape = "Ventana de un extremo de cierre" if event["label_status"] == "labeled_close" else "Extremo de máximo/mínimo"
+        if event["label_status"] == "labeled_wick" and label_rules.get("wick_candidate_radius_bars"):
+            shape = "Ventana de un extremo de mecha"
+        details.append(f"Origen de la etiqueta: {shape}")
     if event is not None and pd.notna(event.get("net_usd")):
         details.append(f"P&L hipotético neto: {event['net_usd']:+.2f} USD")
         if pd.notna(event.get("fees_usd")):
@@ -1005,13 +1375,16 @@ def ml_target_details(row, side, events, rules, features, visual_threshold):
         for field, title in (("entry", "Entrada hipotética"), ("exit", "Salida hipotética")):
             if pd.notna(event.get(field)):
                 details.append(f"{title}: {event[field]:.2f}")
-        details.append(f"Motivo de salida: {event.get('reason', 'No disponible')}")
+        reason = event.get("reason", "No disponible")
+        if reason == "label_horizon":
+            reason = "apertura siguiente al horizonte de etiquetado"
+        details.append(f"Motivo de salida: {reason}")
         opposite = events.get((row.available_utc, -side))
         if (strict_2r and opposite is not None and opposite.get("reason") == "target_touch"
                 and pd.notna(opposite.get("net_usd")) and opposite["net_usd"] > 0):
             details.append(f"Ambas direcciones alcanzan 2R; elegida por mayor P&L neto "
                            f"(opuesta: {opposite['net_usd']:+.2f} USD)")
-    else:
+    elif not swing_travel:
         details.append("P&L hipotético: no disponible en los eventos archivados")
     if "slippage_ticks" in label_rules and "commission_per_side" in label_rules:
         details.append(f"Costes de etiquetado: {label_rules['slippage_ticks']} ticks y "
@@ -1029,8 +1402,33 @@ def ml_target_details(row, side, events, rules, features, visual_threshold):
     return "<br>".join(details)
 
 
+def ml_extrema_target_candidates(data, label_events, rules, features, threshold):
+    events = label_events.set_index(["available_utc", "direction"]).to_dict("index")
+    candles = {row.available_utc: row for row in data.itertuples()}
+    extrema = label_events.close_extremum_zone | label_events.wick_extremum
+    candidates = label_events.loc[extrema].merge(
+        data[["available_utc", "bar_open_utc", "high", "low"]], on="available_utc", validate="many_to_one",
+    )
+    descriptions = {
+        "labeled_close": "Conservada",
+        "labeled_wick": "Conservada",
+        "filtered_by_net_pnl": "Eliminada · P&L neto no positivo",
+        "direction_conflict": "Eliminada · Conflicto con la dirección opuesta",
+    }
+    details = []
+    for event in candidates.itertuples():
+        side = "LONG" if event.direction == 1 else "SHORT"
+        description = descriptions.get(event.label_status)
+        if event.label_status == "unfillable":
+            description = f"Sin evaluar · {rejection_reason(event.status, event.direction)}"
+        detail = ml_target_details(candles[event.available_utc], event.direction, events, rules, features, threshold)
+        details.append(f"{side} · {description}<br>{detail}")
+    return candidates.assign(target=candidates.direction, target_detail=details,
+                             target_kept=candidates.label_status.isin(("labeled_close", "labeled_wick")))
+
+
 def ml_prediction_layers(figure, data, signals, shown, *, threshold=None, show_all=False,
-                         label_events=None, rules=None, features=None):
+                         label_events=None, rules=None, features=None, prediction_offset=2):
     reasons = signals.drop_duplicates("signal_utc").set_index("signal_utc")["status"]
     events = {} if label_events is None else label_events.set_index(["available_utc", "direction"]).to_dict("index")
     features = features if features is not None else [name for name in ("macd_diff", "rsi_change", "price_vs_ema9") if name in data]
@@ -1041,20 +1439,23 @@ def ml_prediction_layers(figure, data, signals, shown, *, threshold=None, show_a
         visual = ml_visual_predictions(data, threshold)
     else:
         visual = data
-    classes = [("long", 1, GREEN, "circle-open"), ("short", -1, RED, "square-open")]
+    gap = candle_marker_gap(data)
+    classes = [("long", 1), ("short", -1)]
     if multiclass and show_all:
-        classes.append(("flat", 0, "#788392", "x"))
-    for name, side, color, marker in classes:
+        classes.append(("flat", 0))
+    for name, side in classes:
         direction = name.upper()
-        if shown.get(f"target_{name}", False):
+        target_symbol, color = TARGET_MARKERS.get(side, (None, "#788392"))
+        anchor = "low" if side == 1 else "high"
+        if side and shown.get(f"target_{name}", False):
             column = f"target_{name}"
             historical = data.loc[data[column].eq(1) if column in data else data.target.eq(side)]
             if not historical.empty:
                 hover = [(str(row.available_utc), ml_target_details(row, side, events, rules or {}, features, threshold))
                          for row in historical.itertuples()]
-                figure.add_scatter(x=ny_axis(historical.bar_open_utc), y=historical.close.tolist(),
+                figure.add_scatter(x=ny_axis(historical.bar_open_utc), y=(historical[anchor] - side * gap).tolist(),
                                    name=f"Target {direction} retrospectivo", mode="markers",
-                                   marker=dict(color=color, size=11, symbol="diamond-open"),
+                                   marker=dict(color=color, size=TARGET_MARKER_SIZE, symbol=target_symbol),
                                    customdata=hover,
                                    hovertemplate=f"Target {direction} retrospectivo" + "<br>%{x|%H:%M} NY"
                                                  "<br>%{customdata[1]}<extra></extra>", row=1, col=1)
@@ -1073,17 +1474,22 @@ def ml_prediction_layers(figure, data, signals, shown, *, threshold=None, show_a
                     hover.append((str(row.available_utc), row.score_long, row.score_short,
                                   row.score_flat if multiclass else None, winner,
                                   visual_decision, archived_decision,
-                                  reasons.get(row.available_utc, "Fuera de ventana de entrada")))
+                                  reasons.get(row.available_utc, "Fuera de ventana de entrada"), row.close))
                 details = "<br>Score LONG %{customdata[1]:.3f}<br>Score SHORT %{customdata[2]:.3f}"
                 if multiclass:
                     details += "<br>Score FLAT %{customdata[3]:.3f}<br>Ganadora: %{customdata[4]}"
                     details += "<br>Con umbral visual: %{customdata[5]}"
-                figure.add_scatter(x=ny_axis(positive.available_utc), y=positive.close.tolist(),
+                level = positive[anchor] - side * prediction_offset * gap if side else positive.close
+                marker = dict(color=color, size=14, symbol="diamond-open", line=dict(width=2)) if side else dict(
+                    color=color, size=10, symbol="x",
+                )
+                figure.add_scatter(x=ny_axis(positive.available_utc), y=level.tolist(),
                                    name=f"Predicción {direction}", mode="markers",
-                                   marker=dict(color=color, size=10, symbol=marker), customdata=hover,
+                                   marker=marker, customdata=hover,
                                    hovertemplate=f"Predicción {direction}" + " %{x|%H:%M} NY" + details
                                                  + "<br>Decisión archivada: %{customdata[6]}"
-                                                 "<br>Estado histórico: %{customdata[7]}<extra></extra>",
+                                                 "<br>Estado histórico: %{customdata[7]}"
+                                                 "<br>Cierre de señal: %{customdata[8]:.2f}<extra></extra>",
                                    row=1, col=1)
             if name != "flat":
                 figure.add_scatter(x=ny_axis(data.available_utc), y=data[f"score_{name}"].tolist(),
@@ -1134,14 +1540,31 @@ def add_ml_indicator_panels(figure, data, minutes, *, native):
     figure.update_xaxes(showspikes=True, spikemode="across", spikesnap="cursor")
 
 
+def local_extrema_session_label_audit(candles, day):
+    """Rebuild a session's candidates and travel outcomes with its archived history."""
+    history = candles.loc[candles.session.le(day)].set_index("available_utc")[mes_local_extrema.BAR_COLUMNS]
+    session = history.loc[history.session.eq(day)]
+    pivots = mes_local_extrema.swing_labels(session)
+    propagated = mes_local_extrema.propagate_targets(pivots)
+    filtered = mes_local_extrema.filter_travel(history.assign(target=propagated.target))
+    return filtered.loc[session.index]
+
+
 def ml_candle_view(run):
     st.header("Velas y decisiones LightGBM")
     rules, config = run["config"]["rules"], run["config"]
     features = list(rules["feature_columns"])
     if "combined_indicator_weights" in rules and "combined_indicator" not in features:
         features.append("combined_indicator")
-    minutes = rules["execution_minutes"]
-    candles = read_macd_indicator(run)
+    minutes = rules.get("indicator_minutes", rules["execution_minutes"])
+    if minutes != rules["execution_minutes"]:
+        st.caption(f"Velas de señal y trailing de {minutes} minutos. Fills, stops y objetivos con barras de "
+                   f"{rules['execution_minutes']} minuto.")
+    archived_candles = read_macd_indicator(run)
+    candles = archived_candles
+    local_extrema = config.get("experiment") == mes_local_extrema.STRATEGY
+    if local_extrema:
+        rules = rules | {"label_rules": mes_local_extrema.TRAVEL_RULES | {"method": "local_extrema_travel"}}
     indicators_ready = False
     try:
         candles = ml_indicator_values(candles)
@@ -1167,7 +1590,8 @@ def ml_candle_view(run):
     else:
         day = st.selectbox("Sesión NY", sorted(candles.session.unique()), key="ml_session_date")
         trades = trades.loc[trades.entry_utc.dt.tz_convert(NY).dt.strftime("%Y-%m-%d").eq(day)]
-    data = candles.loc[candles.session.eq(day)]
+    session_candles = candles.loc[candles.session.eq(day)]
+    data = session_candles
     if view == "Operaciones":
         padding = pd.Timedelta(minutes=4 * minutes)
         data = data.loc[data.bar_open_utc.ge(pd.Timestamp(trade.indicator_open_utc) - padding)
@@ -1175,8 +1599,20 @@ def ml_candle_view(run):
     if data.empty:
         st.info("Faltan las velas archivadas de la selección.")
         return
+    uses_delta = "volume_delta" in features
+    data = data.assign(volume_delta=candle_volume_delta(data))
+    if not uses_delta:
+        features.append("volume_delta")
+    delta_column = {"volume_delta": st.column_config.NumberColumn(
+        "Delta estimado (contratos)",
+        help=("Variable de entrada del modelo." if uses_delta else "Referencia visual para este modelo.")
+        + " Se calcula con el volumen y el signo de cierre menos apertura.",
+    )}
     signals = read_table(run, "signals.csv", ("signal_utc",))
     signals = signals.loc[signals.signal_utc.isin(data.available_utc)]
+    missing_features = [column for column in features if column not in signals and column in data]
+    if missing_features:
+        signals = signals.join(data.set_index("available_utc")[missing_features], on="signal_utc")
     threshold, show_all = None, False
     if "score_flat" in data:
         original_threshold = float(rules["confidence_threshold"])
@@ -1198,15 +1634,28 @@ def ml_candle_view(run):
     target_area, model_area, trades_area = st.columns(3)
     controls = {}
     for area, widgets in (
-        (target_area, (("target_long", "Target LONG", False), ("target_short", "Target SHORT", False))),
+        (target_area, (("target_long", "Target LONG", True), ("target_short", "Target SHORT", True))),
         (model_area, (("prediction_long", "Predicciones LONG", True), ("prediction_short", "Predicciones SHORT", True))),
         (trades_area, (("entry_long", "Entradas LONG", True), ("entry_short", "Entradas SHORT", True),
                        ("exits", "Salidas", True), ("stop", "Stop-loss", True), ("target", "Take-profit", True))),
     ):
         for key, label, default in widgets:
-            controls[key] = area.checkbox(label, value=default, key=f"ml_show_{key}")
+            controls[key] = (False if key == "target" and rules.get("take_profit", True) is None else
+                             area.checkbox(label, value=default, key=f"ml_show_{key}"))
     if show_all:
         controls["prediction_flat"] = model_area.checkbox("Predicciones FLAT", value=True, key="ml_show_prediction_flat")
+    show_targets = controls["target_long"] or controls["target_short"]
+    target_candidates = None
+    if show_targets and local_extrema:
+        label_audit = local_extrema_session_label_audit(archived_candles, day)
+        known = session_candles.set_index("available_utc").target.dropna()
+        if known.empty:
+            data = data.assign(target=label_audit.filtered_target.reindex(data.available_utc).array)
+            st.caption("Targets retrospectivos reconstruidos para esta sesión con las velas archivadas.")
+        if label_audit.filtered_target.reindex(known.index).eq(known).fillna(False).all():
+            target_candidates = travel_target_candidates(label_audit.loc[label_audit.index.isin(data.available_utc)])
+        else:
+            st.warning("La reconstrucción del filtro difiere de las etiquetas archivadas. Se muestran las archivadas.")
     native_indicators = True
     if indicators_ready:
         alignment = st.radio("Alineación de indicadores", ("Vela del target", "Cierre (confirmación)"), horizontal=True,
@@ -1214,18 +1663,31 @@ def ml_candle_view(run):
                              help="Vela del target coloca el valor en la apertura de su vela; se conoce al cierre indicado en el tooltip.")
         native_indicators = alignment == "Vela del target"
     label_events = None
-    if (controls["target_long"] or controls["target_short"]) and rules.get("label_rules", {}).get("method") == "independent_hypothetical_entries":
+    if show_targets and rules.get("label_rules", {}).get("method") in (
+        "independent_hypothetical_entries", "local_extrema_then_simulated_net_pnl",
+    ):
         try:
             label_events = read_ml_label_events(run, data.available_utc.min(), data.available_utc.max())
+            if rules["label_rules"]["method"] == "local_extrema_then_simulated_net_pnl":
+                target_candidates = ml_extrema_target_candidates(data, label_events, rules, features, threshold)
         except (OSError, ValueError, KeyError) as error:
             st.warning(f"No se pudo verificar el P&L de las etiquetas: {error}. Los targets mostrarán los datos disponibles.")
+    marker_controls = controls.copy()
+    if target_candidates is not None:
+        target_view = target_area.radio("Etiquetas en el gráfico", TARGET_VIEWS, key=f"ml_target_display_{run['id']}")
+        directions = [side for side, name in ((1, "long"), (-1, "short")) if controls[f"target_{name}"]]
+        target_candidates = target_candidates.loc[target_candidates.target.isin(directions)]
+        marker_controls.update(target_long=False, target_short=False)
     figure = minute_candle_figure(data.rename(columns={"bar_open_utc": "bar_start_utc"}),
                                  macd_panel=True, price_minutes=minutes, ml_panels=indicators_ready,
-                                 feature_columns=rules["feature_columns"])
+                                 feature_columns=features)
     if indicators_ready:
         add_ml_indicator_panels(figure, data, minutes, native=native_indicators)
-    ml_prediction_layers(figure, data, signals, controls, threshold=threshold, show_all=show_all,
-                         label_events=label_events, rules=rules, features=rules["feature_columns"])
+    if target_candidates is not None:
+        add_target_filter_markers(figure, data, target_candidates, target_view)
+    ml_prediction_layers(figure, data, signals, marker_controls, threshold=threshold, show_all=show_all,
+                         label_events=label_events, rules=rules, features=features,
+                         prediction_offset=3.75 if target_candidates is not None else 2)
     sides = [side for side, name in ((1, "long"), (-1, "short")) if controls[f"entry_{name}"]]
     trade_fill_markers(figure, trades, directional=True, entry_sides=sides, exits=controls["exits"])
     for field, label, color in (("stop", "Stop-loss", RED), ("target", "Take-profit", GREEN)):
@@ -1239,7 +1701,10 @@ def ml_candle_view(run):
                                    row=1, col=1)
     selection = show_candle_chart(figure, 1250 if indicators_ready else 830,
                                  selection_key=f"ml_chart_{run['id']}_{day}_{view}_{native_indicators}")
-    st.caption("Los targets se dibujan en la vela etiquetada. Las predicciones aparecen cuando el cierre las hace disponibles.")
+    if target_candidates is not None:
+        st.caption("Flechas para candidatos iniciales, círculos azules para conservados y cruces para eliminados.")
+    else:
+        st.caption("Flechas en la vela etiquetada, rombos en el cierre de confirmación y triángulos en el precio de entrada.")
     if indicators_ready:
         st.caption("MACD = EMA12 − EMA26; Signal = SMA9 del MACD; macd_diff = MACD − Signal. "
                    "RSI14 Wilder y rsi_change = RSI actual − anterior. price_vs_ema9 = (cierre − EMA9) / cierre. "
@@ -1251,7 +1716,9 @@ def ml_candle_view(run):
         stamp = pd.Timestamp(point["x"])
         stamp = stamp.tz_localize(NY) if stamp.tzinfo is None else stamp.tz_convert(NY)
         st.write(f"{trace.name or 'Vela'} · {stamp:%d/%m/%Y %H:%M} NY")
-        if "customdata" in point and (trace.name or "").startswith(("Target ", "Predicción ")):
+        name = trace.name or ""
+        label_marker = name.startswith(("Target ", "Iniciales · ")) or name in ("Conservadas", "Eliminadas")
+        if "customdata" in point and (label_marker or name.startswith("Predicción ")):
             custom = point["customdata"]
             available = pd.Timestamp(custom[0] if isinstance(custom, list) else custom)
             row = data.loc[data.available_utc.eq(available)]
@@ -1261,9 +1728,9 @@ def ml_candle_view(run):
             if threshold is not None:
                 row = ml_visual_predictions(row, threshold)
                 detail_columns.extend(["visual_winner", "visual_decision"])
-            st.dataframe(row[detail_columns], hide_index=True, width="stretch")
+            st.dataframe(row[detail_columns], column_config=delta_column, hide_index=True, width="stretch")
             if isinstance(custom, list):
-                st.write(custom[-1].replace("<br>", "\n\n") if (trace.name or "").startswith("Target ") else custom[-1])
+                st.write(custom[1].replace("<br>", "\n\n") if label_marker else custom[7])
             elif "score_flat" in data:
                 st.write("Etiqueta de una operación hipotética que alcanzó el objetivo de 2R.")
             elif "target_long" in targets:
@@ -1279,10 +1746,9 @@ def ml_candle_view(run):
                 if not entry_signal.empty:
                     st.caption("Se ejecutó una sola predicción direccional, con la otra dirección en cero.")
                     st.dataframe(entry_signal[["decision", "pred_long", "pred_short", *features,
-                                               "score_long", "score_short"]], hide_index=True, width="stretch")
-    if not trades.empty:
-        trade_table(trades)
-    with st.expander("Features, scores, targets retrospectivos y estado operativo"):
+                                               "score_long", "score_short"]], column_config=delta_column,
+                                 hide_index=True, width="stretch")
+    with st.expander("Variables por vela, predicciones y targets", expanded=uses_delta):
         targets = [column for column in ("target", "target_long", "target_short") if column in data]
         scores = [column for column in ("score_long", "score_short", "score_flat", "confidence") if column in data]
         columns = ["bar_open_utc", "available_utc", *features, "pred_long", "pred_short", *scores, *targets, "decision"]
@@ -1298,12 +1764,14 @@ def ml_candle_view(run):
         display["Estado de ejecución"] = display.available_utc.map(signals.set_index("signal_utc").status)
         for name in ("bar_open_utc", "available_utc"):
             display[name] = display[name].dt.tz_convert(NY).dt.strftime("%H:%M:%S")
-        st.dataframe(display, hide_index=True, width="stretch")
+        st.dataframe(display, column_config=delta_column, hide_index=True, width="stretch")
+    if not trades.empty:
+        trade_table(trades)
 
 
 def candle_view(run):
     strategy = run["config"].get("experiment")
-    if strategy in ML_EXPERIMENTS:
+    if is_ml_run(run["config"]) or strategy == mes_local_extrema.STRATEGY:
         ml_candle_view(run)
         return
     st.header("Visor de operaciones")
@@ -1808,14 +2276,19 @@ def main():
     st.title("Laboratorio cuantitativo")
     catalog = Catalog()
     page = st.sidebar.radio("Vista", (
-        "Explorador", "Resumen", "Estadística", "Velas", "Comparador", "Auditoría FVAB", "Diagnóstico F1",
+        "Explorador", "Resumen", "Estadística", "Velas", "Comparador", "Auditoría FVAB", "Diagnóstico F1", "Etiquetas",
     ))
     if page == "Explorador":
         st.header("Experimentos")
-    filter_area = st if page == "Explorador" else st.sidebar
-    positive_only = filter_area.checkbox("Solo P&L neto positivo", value=True, key="positive_runs_only")
+    if page != "Etiquetas":
+        filter_area = st if page == "Explorador" else st.sidebar
+        positive_only = filter_area.checkbox("Solo P&L neto positivo", value=True, key="positive_runs_only")
+    include_archived = st.sidebar.checkbox("Mostrar archivados", key="include_archived")
     try:
-        matching_runs = catalog.runs()
+        if page == "Etiquetas":
+            local_extrema_view(catalog, include_archived)
+            return
+        matching_runs = catalog.runs(include_archived=include_archived)
         empty_message = "Aún no hay ejecuciones registradas."
         if page == "Explorador" and matching_runs:
             matching_runs = filter_explorer_runs(matching_runs)
@@ -1824,7 +2297,10 @@ def main():
         if matching_runs and positive_only:
             empty_message = "No hay ejecuciones con P&L neto positivo."
         if page == "Explorador":
-            if run := explorer(catalog, catalog.experiments(), matching_runs, runs, empty_message):
+            experiments = catalog.experiments(include_archived=include_archived)
+            if any(e["name"] == mes_local_extrema.STRATEGY and not e["run_count"] for e in experiments):
+                st.info(f"{mes_local_extrema.STRATEGY} · Revisión de máximos y mínimos en la vista Etiquetas.")
+            if run := explorer(catalog, experiments, matching_runs, runs, empty_message):
                 summary(run)
         elif page == "Comparador":
             comparator(runs)

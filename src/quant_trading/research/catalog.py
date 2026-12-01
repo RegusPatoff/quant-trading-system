@@ -35,6 +35,10 @@ MIGRATIONS = (
     );
     CREATE INDEX runs_by_experiment ON runs(experiment_id, registered_at);
     """,
+    """
+    ALTER TABLE experiments ADD COLUMN archived_at TEXT;
+    ALTER TABLE runs ADD COLUMN archived_at TEXT;
+    """,
 )
 
 
@@ -83,22 +87,34 @@ class Catalog:
         identifier = uuid4().hex
         with self._connection(write=True) as db:
             db.execute(
-                "INSERT INTO experiments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO experiments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
                 (identifier, name, description, hypothesis, strategy, market, instrument, _now(),
                  _dump(list(tags)), state, "", "", "pendiente", related_id),
             )
         return identifier
 
-    def experiments(self):
+    def experiments(self, *, include_archived=True):
+        run_filter = "" if include_archived else "AND r.archived_at IS NULL"
+        experiment_filter = "" if include_archived else "WHERE e.archived_at IS NULL"
         with self._connection() as db:
-            rows = db.execute("""
+            rows = db.execute(f"""
                 SELECT e.*, COUNT(r.id) AS run_count,
                        MAX(r.executed_at) AS latest_execution,
                        MAX(r.registered_at) AS latest_registration
-                FROM experiments e LEFT JOIN runs r ON r.experiment_id = e.id
+                FROM experiments e LEFT JOIN runs r ON r.experiment_id = e.id {run_filter}
+                {experiment_filter}
                 GROUP BY e.id ORDER BY e.name
                 """).fetchall()
         return [dict(row) | {"tags": json.loads(row["tags"])} for row in rows]
+
+    def archive_all(self):
+        """Hide current research records in one transaction, preserving their identities."""
+        archived_at = _now()
+        with self._connection(write=True) as db:
+            experiments = db.execute("UPDATE experiments SET archived_at=? WHERE archived_at IS NULL",
+                                     (archived_at,)).rowcount
+            runs = db.execute("UPDATE runs SET archived_at=? WHERE archived_at IS NULL", (archived_at,)).rowcount
+        return experiments, runs
 
     def update_research(self, experiment_id, *, notes, conclusions, decision, state):
         if decision not in DECISIONS or not state.strip():
@@ -145,10 +161,12 @@ class Catalog:
                     raise ValueError("El run ya existe con archivos o resultados distintos")
                 return identifier
             db.execute(
-                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
                 (identifier, experiment_id, _now(), executed_at, period_class, git_dirty, status,
                  self._path_reference(artifact_dir), self._path_reference(dataset_dir), *payload, issue),
             )
+            db.execute("UPDATE experiments SET archived_at=NULL WHERE id=? AND archived_at IS NOT NULL",
+                       (experiment_id,))
         return identifier
 
     def import_run(self, experiment_id, directory, *, dataset=None, period_class=None,
@@ -185,10 +203,15 @@ class Catalog:
             artifact_dir=None, dataset_dir=dataset,
         )
 
-    def runs(self, experiment_id=None):
+    def runs(self, experiment_id=None, *, include_archived=True):
         query = "SELECT r.*, e.name, e.strategy, e.market, e.instrument FROM runs r JOIN experiments e ON e.id=r.experiment_id"
+        where = []
+        if not include_archived:
+            where.extend(("r.archived_at IS NULL", "e.archived_at IS NULL"))
         if experiment_id is not None:
-            query += " WHERE r.experiment_id=?"
+            where.append("r.experiment_id=?")
+        if where:
+            query += " WHERE " + " AND ".join(where)
         with self._connection() as db:
             rows = db.execute(query + " ORDER BY r.registered_at DESC, r.id",
                               () if experiment_id is None else (experiment_id,)).fetchall()

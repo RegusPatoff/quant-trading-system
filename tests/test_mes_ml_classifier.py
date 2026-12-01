@@ -290,6 +290,43 @@ def test_full_session_rejects_missing_scheduled_liquidation():
         ml.replay(prepared, scored, date.fromisoformat(DAY), mes_orb.Assumptions(.75), full_session=True)
 
 
+@pytest.mark.parametrize("side", [1, -1])
+def test_capped_stop_recomputes_risk_and_two_r_for_labels_and_replay(side):
+    from quant_trading.research import mes_ml_multiclass as multi
+
+    prepared, scored, due = replay_data(5)
+    scored = scored.iloc[:1].assign(atr=11.07, pred_long=int(side == 1), pred_short=int(side == -1))
+    bars = prepared.windows[DAY][1]
+    bars.loc[due, "high" if side == 1 else "low"] = 100 + side * 25
+    costs = mes_orb.Assumptions(.75, 2)
+    _, original, _ = ml.replay(prepared, scored, date.fromisoformat(DAY), costs,
+                               full_session=True, trailing_stop=True)
+    assert original.empty
+    _, trades, _ = ml.replay(prepared, scored, date.fromisoformat(DAY), costs,
+                             full_session=True, trailing_stop=True, capped_stop=True)
+    trade, = trades.itertuples()
+    assert trade.initial_risk_points == 12.
+    assert trade.stop == trade.entry - side * 12.
+    assert trade.target == trade.entry + side * 24.
+    _, events = ml.net_pnl_labels(prepared, scored, full_session=True, trailing_stop=True, capped_stop=True)
+    event, = events.loc[events.direction.eq(side)].itertuples()
+    assert event.net_usd == trade.net_usd and event.target == trade.target and event.stop == trade.stop
+    assert multi.targets_at_2r(scored.index, events).at[due] == side
+
+
+def test_capped_stop_retains_the_minimum_risk_and_rejects_future_feature_selection():
+    from types import SimpleNamespace
+    from quant_trading.research.run_mes_ml_stop_cap import select_features
+
+    prepared, scored, _ = replay_data(5)
+    scored["atr"] = 1.
+    signals, trades, _ = ml.replay(prepared, scored, date.fromisoformat(DAY), mes_orb.Assumptions(.75),
+                                   full_session=True, trailing_stop=True, capped_stop=True)
+    assert signals.status.tolist() == ["entry_risk", "entry_risk"] and trades.empty
+    with pytest.raises(ValueError, match="solo admite"):
+        select_features(SimpleNamespace(matrix=scored))
+
+
 def test_multiclass_target_requires_actual_2r_and_resolves_both_directions():
     from quant_trading.research import mes_ml_multiclass as multi
 
@@ -310,6 +347,55 @@ def test_multiclass_target_requires_actual_2r_and_resolves_both_directions():
     targets = multi.targets_at_2r(index, events)
     assert targets.iloc[:4].tolist() == [0, 1, -1, 0]
     assert pd.isna(targets.iloc[4])
+
+
+def execution_audit_data():
+    prepared, scored, due = replay_data(1)
+    closes = pd.date_range(due, periods=3, freq="5min")
+    prepared.indicator = pd.DataFrame({"bar_open_utc": closes - pd.Timedelta(minutes=5),
+                                       "close": [100., 105., 100.]}, index=closes)
+    scored = scored.iloc[[0]].assign(bar_open_utc=due - pd.Timedelta(minutes=5))
+    return prepared, scored, due
+
+
+def test_execution_audit_reaches_minute_target_before_later_stop():
+    prepared, scored, due = execution_audit_data()
+    bars = prepared.windows[DAY][1]
+    bars.loc[due, "high"] = 107.
+    bars.loc[due + mes_orb.MINUTE, "low"] = 95.
+    costs = mes_orb.Assumptions(.75, 2)
+    _, fills, _ = ml.replay(prepared, scored, date.fromisoformat(DAY), costs, full_session=True,
+                             trailing_stop=True, execution_audit=True)
+    fill, = fills.itertuples()
+    assert (fill.entry_utc, fill.exit_utc, fill.reason) == (due, due + mes_orb.MINUTE, "target_touch")
+    assert fill.net_usd == 28.5 and not fill.ambiguous_intrabar
+
+
+def test_execution_audit_tightens_on_the_five_minute_close_and_not_earlier():
+    prepared, scored, due = execution_audit_data()
+    minute = mes_orb.MINUTE
+    bars = prepared.windows[DAY][1]
+    bars.loc[due + minute, ["open", "low", "high", "close"]] = [100., 100., 105., 105.]
+    bars.loc[due + 2 * minute, ["open", "low", "high", "close"]] = [105., 99., 105., 100.]
+    bars.loc[due + 4 * minute, ["open", "low", "high", "close"]] = [100., 100., 105., 105.]
+    bars.loc[due + 5 * minute, ["open", "low", "high", "close"]] = [104., 101.5, 104., 102.]
+    costs = mes_orb.Assumptions(.75, 2)
+    _, fills, _ = ml.replay(prepared, scored, date.fromisoformat(DAY), costs, full_session=True,
+                             trailing_stop=True, execution_audit=True)
+    fill, = fills.itertuples()
+    assert fill.trailing_stop_moves == 1
+    assert fill.active_stop_at_exit == 102.
+    assert fill.exit_utc == due + 6 * minute and fill.reason == "trailing_stop"
+    assert fill.exit == 101.5 and fill.net_usd == 3.5
+
+
+def test_execution_audit_does_not_fill_old_signal_after_an_entry_gap():
+    prepared, scored, due = execution_audit_data()
+    opening, bars, identity = prepared.windows[DAY]
+    prepared.windows[DAY] = opening, bars.drop(due), identity
+    signals, fills, _ = ml.replay(prepared, scored, date.fromisoformat(DAY), mes_orb.Assumptions(.75, 2),
+                                   full_session=True, trailing_stop=True, execution_audit=True)
+    assert signals.status.tolist() == ["missing_entry_bar"] and fills.empty
 
 
 def test_multiclass_confidence_has_one_direction_and_logs_abstention():
@@ -511,7 +597,7 @@ def test_label_and_prediction_markers_have_independent_visibility_and_timestamps
     pytest.importorskip("streamlit")
     dashboard = run_path(str(Path(__file__).resolve().parents[1] / "scripts/research_dashboard.py"))
     _, scored, due = replay_data(5)
-    candles = scored.rename_axis("available_utc").reset_index().assign(target=[1, -1])
+    candles = scored.rename_axis("available_utc").reset_index().assign(target=[1, -1], high=101., low=99.)
     signals = pd.DataFrame({"signal_utc": [due], "status": ["filled"]})
     figure = subplots.make_subplots(rows=3, cols=1)
     dashboard["ml_prediction_layers"](figure, candles, signals,

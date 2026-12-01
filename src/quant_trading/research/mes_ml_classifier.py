@@ -3,7 +3,7 @@
 from collections import Counter
 from dataclasses import dataclass, replace
 import json
-from math import floor
+from math import floor, isfinite
 
 import numpy as np
 import pandas as pd
@@ -18,6 +18,7 @@ NET_PNL_FULL_SESSION = f"{NET_PNL_STRATEGY}-FULL-SESSION"
 NET_PNL_TRAILING_STOP = f"{NET_PNL_FULL_SESSION}-TRAILING-STOP"
 MULTICLASS_2R = "MES-ML-CLASSIFIER-001-MULTICLASS-2R"
 MULTICLASS_2R_MULTI_ENTRY = f"{MULTICLASS_2R}-MULTI-ENTRY"
+MULTICLASS_2R_EXECUTION_AUDIT = f"{MULTICLASS_2R}-EXECUTION-5M1M"
 FEATURE_VERSION = "1.0.0"
 FEATURE_COLUMNS = ["macd_diff", "rsi_change", "price_vs_ema9"]
 COMBINED_FEATURE_COLUMNS = [*FEATURE_COLUMNS, "combined_indicator"]
@@ -59,6 +60,11 @@ PNL_LABEL_SCHEMAS = {
 TRAILING_STOP_STRATEGIES = {NET_PNL_TRAILING_STOP, MULTICLASS_2R}
 FULL_SESSION_STRATEGIES = {NET_PNL_FULL_SESSION, *TRAILING_STOP_STRATEGIES}
 TRAILING_TRADE_FIELDS = ["active_stop_at_exit", "trailing_stop_moves", "trailing_stop_history"]
+STOP_CAP_POINTS = 12.
+CAPPED_2R_LABEL_RULES = PNL_LABEL_SCHEMAS[MULTICLASS_2R] | {
+    "initial_stop_cap_points": STOP_CAP_POINTS,
+    "risk_distance": "min(tick-rounded 1.5 ATR14, 12 points); reject below 2 points",
+}
 DECISION_FIELDS = ["pred_long", "pred_short", "score_long", "score_short"]
 SIGNAL_FIELDS = ["signal_utc", "indicator_open_utc", "direction", "signal_close", "atr", "stop_distance",
                  "estimated_risk_points", "effective_risk_points", "stop", "target", "status",
@@ -80,8 +86,14 @@ def rsi_wilder(close, periods=14):
     return (100 * gain.div(total)).where(total.ne(0), 50.).reindex(close.index)
 
 
-def features(indicator, *, combined_feature=False):
+def features(indicator, *, combined_feature=False, feature_group=None, timeframe=None):
     """The archived indicator is already causal and segmented by contract and gap."""
+    if feature_group is not None:
+        from quant_trading.research.mes_ml_feature_engine import build_features
+
+        if combined_feature:
+            raise ValueError("El indicador combinado no pertenece a los grupos de variables")
+        return build_features(indicator, feature_group, timeframe)
     values = []
     for _, bars in indicator.groupby("segment", sort=False):
         close = bars.close
@@ -278,16 +290,24 @@ class DecisionPolicy(macd.Policy):
 
 
 class TrailingStopPolicy(DecisionPolicy):
-    def __init__(self, opening, predictions, max_entries):
+    breakeven_first = False
+
+    def __init__(self, opening, predictions, max_entries, *, execution_duration=mes_fvab.FIVE, indicator_closes=None,
+                 max_entry_risk_points=macd.Policy.max_entry_risk_points):
         super().__init__(opening, predictions, max_entries, full_session=True)
+        self.execution_duration = execution_duration
+        self.indicator_closes = indicator_closes
+        self.max_entry_risk_points = max_entry_risk_points
         self.active_stop = None
         self.stop_history = []
+        self.best_trailing_close = None
 
     def authorize(self, signal, stamp, opening, assumptions):
         position, status = super().authorize(signal, stamp, opening, assumptions)
         if position is not None:
             self.active_stop = position.stop
             self.stop_history = []
+            self.best_trailing_close = None
         return position, status
 
     def protection(self, position):
@@ -295,14 +315,24 @@ class TrailingStopPolicy(DecisionPolicy):
 
     def observe_execution(self, position, stamp, bar, event):
         super().observe_execution(position, stamp, bar, event)
-        available = stamp + mes_fvab.FIVE
+        available = stamp + self.execution_duration
         if event is not None or available >= self.liquidation_time:
+            return
+        confirmed_close = bar.close if self.indicator_closes is None else self.indicator_closes.get(available)
+        if confirmed_close is None:
             return
         side = position.direction
         risk = abs(position.entry - position.stop)
-        if side * (bar.close - position.entry) < TRAILING_STOP_RULES["activation_r"] * risk:
+        if side * (confirmed_close - position.entry) < TRAILING_STOP_RULES["activation_r"] * risk:
             return
-        raw_stop = bar.close - side * TRAILING_STOP_RULES["distance_r"] * risk
+        raw_stop = confirmed_close - side * TRAILING_STOP_RULES["distance_r"] * risk
+        if self.breakeven_first:
+            previous = self.best_trailing_close
+            if previous is not None and side * (confirmed_close - previous) <= 0:
+                return
+            self.best_trailing_close = confirmed_close
+            if previous is None:
+                raw_stop = position.entry
         stop = side * floor(side * raw_stop / mes_orb.TICK) * mes_orb.TICK
         if side * (stop - self.active_stop) > 0:
             self.active_stop = stop
@@ -316,19 +346,103 @@ class TrailingStopPolicy(DecisionPolicy):
         }
 
 
-def net_pnl_labels(prepared, matrix, *, full_session=False, trailing_stop=False):
+OPPOSITE_ML_EXIT = "opposite_ml_signal"
+
+
+class TargetlessTrailingStopPolicy(TrailingStopPolicy):
+    def __init__(self, *args, opposite_ml_exit=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.opposite_ml_exit = opposite_ml_exit
+
+    def authorize(self, signal, stamp, opening, assumptions):
+        position, status = super().authorize(signal, stamp, opening, assumptions)
+        if position is not None:
+            signal["target"] = None
+            position = replace(position, target=None)
+        return position, status
+
+    def exit_intent(self, position, available):
+        if not self.opposite_ml_exit or not position.entered_at < available < self.liquidation_time:
+            return None
+        prediction = self.predictions.get(available)
+        if prediction is not None and not prediction.confidence_rejected:
+            _, direction = decision(prediction.pred_long, prediction.pred_short)
+            if direction == -position.direction:
+                return {"reason": OPPOSITE_ML_EXIT, "available": available, "preserve_open_protection": True}
+        return None
+
+
+LABEL_HORIZON_EXIT = "label_horizon"
+
+
+class OneAtrTrailingStopPolicy(TargetlessTrailingStopPolicy):
+    stop_atr_multiple = 1.
+    breakeven_first = True
+
+    def __init__(self, *args, label_horizon_bars=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.label_horizon_bars = label_horizon_bars
+
+    def request(self, signal, assumptions):
+        atr = signal["atr"]
+        if signal["direction"] and (pd.isna(atr) or not isfinite(atr) or atr <= 0):
+            return "atr_warmup"
+        status = super().request(signal, assumptions)
+        return "authorized" if status == "entry_risk" else status
+
+    def exit_intent(self, position, available):
+        if self.label_horizon_bars is not None:
+            due = position.entered_at + self.label_horizon_bars * self.execution_duration
+            if due <= available < self.liquidation_time:
+                return {"reason": LABEL_HORIZON_EXIT, "available": available, "preserve_open_protection": True}
+        return super().exit_intent(position, available)
+
+
+class CappedTrailingStopPolicy(TrailingStopPolicy):
+    def request(self, signal, assumptions):
+        status = super().request(signal, assumptions)
+        if status == "entry_risk" and signal["stop_distance"] > STOP_CAP_POINTS:
+            signal.update(stop_distance=STOP_CAP_POINTS, estimated_risk_points=STOP_CAP_POINTS)
+            return "authorized"
+        return status
+
+
+def net_pnl_labels(prepared, matrix, *, full_session=False, trailing_stop=False, capped_stop=False, take_profit=True,
+                   max_entry_risk_points=macd.Policy.max_entry_risk_points, label_horizon_bars=None):
     """Replay one independent hypothetical entry per direction on each eligible bar."""
     targets = pd.DataFrame(pd.NA, index=matrix.index, columns=NET_PNL_TARGETS, dtype="Int8")
     assumptions = mes_orb.Assumptions(NET_PNL_LABEL_RULES["commission_per_side"], NET_PNL_LABEL_RULES["slippage_ticks"])
     cash = assumptions.initial_equity
     duration = prepared.execution_duration
+    if capped_stop and not trailing_stop:
+        raise ValueError("El stop limitado requiere la política con trailing")
+    if not take_profit and (not trailing_stop or capped_stop):
+        raise ValueError("Las etiquetas sin objetivo requieren el trailing original")
+    if label_horizon_bars is not None and (
+        type(label_horizon_bars) is not int or label_horizon_bars <= 0 or take_profit or not trailing_stop
+        or capped_stop or max_entry_risk_points != macd.Policy.max_entry_risk_points
+    ):
+        raise ValueError("El horizonte de etiquetado requiere el stop de 1 ATR sin límites y trailing")
+    if max_entry_risk_points != macd.Policy.max_entry_risk_points and (
+        not trailing_stop or capped_stop or not isfinite(max_entry_risk_points) or max_entry_risk_points < 2
+    ):
+        raise ValueError("El límite de riesgo alternativo requiere trailing y un máximo válido")
     if trailing_stop and (not full_session or duration != mes_fvab.FIVE):
         raise ValueError("El trailing stop requiere la sesión ampliada de 5 minutos")
     trade_columns = ["entry_utc", "exit_utc", "entry", "exit", "reason", "net_usd", "fees_usd",
                      "slippage_usd", "ambiguous_intrabar"]
     if trailing_stop:
         trade_columns.extend(TRAILING_TRADE_FIELDS)
+    if capped_stop or label_horizon_bars is not None:
+        trade_columns.extend(("stop", "target", "initial_risk_points"))
     events = []
+    policy_class = CappedTrailingStopPolicy if capped_stop else TrailingStopPolicy
+    if not take_profit:
+        policy_class = TargetlessTrailingStopPolicy
+    policy_options = {}
+    if label_horizon_bars is not None:
+        policy_class = OneAtrTrailingStopPolicy
+        policy_options["label_horizon_bars"] = label_horizon_bars
     for session, candidates in matrix.groupby("session", sort=False):
         if session not in prepared.windows:
             continue
@@ -347,7 +461,8 @@ def net_pnl_labels(prepared, matrix, *, full_session=False, trailing_stop=False)
                 pred_long=int(side == 1), pred_short=int(side == -1),
                 score_long=float(side == 1), score_short=float(side == -1),
             )
-            policy = (TrailingStopPolicy(opening, scored, max_entries=len(scored)) if trailing_stop else
+            policy = (policy_class(opening, scored, max_entries=len(scored),
+                                   max_entry_risk_points=max_entry_risk_points, **policy_options) if trailing_stop else
                       DecisionPolicy(opening, scored, max_entries=len(scored), full_session=full_session))
             for stamp in candidates.index:
                 # Isolate one proposal while retaining the original liquidation and protection rules.
@@ -362,36 +477,63 @@ def net_pnl_labels(prepared, matrix, *, full_session=False, trailing_stop=False)
                 event = {"available_utc": stamp, "direction": side, "status": signals[0]["status"]}
                 if trades:
                     trade, = trades
-                    targets.at[stamp, f"target_{direction}"] = int(trade["net_usd"] > 0)
-                    event.update({key: trade[key] for key in trade_columns})
+                    if label_horizon_bars is not None and trade["reason"] == "critical_gap":
+                        event["status"] = "incomplete_label_window"
+                    else:
+                        targets.at[stamp, f"target_{direction}"] = int(trade["net_usd"] > 0)
+                        event.update({key: trade[key] for key in trade_columns})
                 events.append(event)
     columns = ["available_utc", "direction", "status", *trade_columns]
     return targets, pd.DataFrame(events, columns=columns)
 
 
 def replay(prepared, scored, start, assumptions, *, max_entries=1, combined=False, full_session=False,
-           trailing_stop=False):
+           trailing_stop=False, execution_audit=False, capped_stop=False,
+           max_entry_risk_points=macd.Policy.max_entry_risk_points, opposite_ml_exit=False, one_atr_uncapped=False):
     if max_entries is not None and (type(max_entries) is not int or max_entries < 1):
         raise ValueError("El máximo de operaciones por sesión debe ser un entero positivo o None")
     if {"target", *NET_PNL_TARGETS}.intersection(scored.columns):
         raise ValueError("El replay acepta únicamente predicciones causales")
-    if trailing_stop and (not full_session or combined or prepared.execution_duration != mes_fvab.FIVE):
+    duration = prepared.execution_duration
+    if capped_stop and (not trailing_stop or execution_audit):
+        raise ValueError("El stop limitado requiere la política con trailing de la sesión ampliada")
+    if max_entry_risk_points != macd.Policy.max_entry_risk_points and (
+        not trailing_stop or capped_stop or not isfinite(max_entry_risk_points) or max_entry_risk_points < 2
+    ):
+        raise ValueError("El límite de riesgo alternativo requiere trailing y un máximo válido")
+    if execution_audit and (not full_session or not trailing_stop or max_entries != 1 or combined
+                            or duration != mes_orb.MINUTE or prepared.indicator.empty
+                            or not (prepared.indicator.index - prepared.indicator.bar_open_utc).eq(mes_fvab.FIVE).all()):
+        raise ValueError("La auditoría requiere velas de señal de 5 minutos, ejecución de 1 minuto y una entrada por sesión")
+    if trailing_stop and (not full_session or combined or (duration != mes_fvab.FIVE and not execution_audit)):
         raise ValueError("El trailing stop requiere la sesión ampliada de 5 minutos y las variables originales")
+    if opposite_ml_exit and (not trailing_stop or capped_stop or execution_audit):
+        raise ValueError("La salida por señal contraria requiere el trailing de 5 minutos sin objetivo fijo")
+    if one_atr_uncapped and (not opposite_ml_exit or max_entry_risk_points != macd.Policy.max_entry_risk_points):
+        raise ValueError("El stop de 1 ATR sin límite requiere la ejecución con salida por señal contraria")
+    indicator_closes = prepared.indicator.close.to_dict() if execution_audit else None
     initial = cash = assumptions.initial_equity
     signals, trades = [], []
     equity = [{"timestamp_utc": pd.Timestamp(start, tz=mes_orb.NY).tz_convert("UTC"),
                "equity_usd": initial, "realized_net_usd": 0.}]
     groups = dict(iter(scored.groupby("session", sort=False)))
     counts = Counter()
+    policy_class = CappedTrailingStopPolicy if capped_stop else TrailingStopPolicy
+    policy_options = {}
+    if opposite_ml_exit:
+        policy_class = OneAtrTrailingStopPolicy if one_atr_uncapped else TargetlessTrailingStopPolicy
+        policy_options["opposite_ml_exit"] = True
     for day, (opening, bars, identity) in prepared.windows.items():
         predictions = groups.get(day, scored.iloc[:0])
-        policy = (TrailingStopPolicy(opening, predictions, max_entries) if trailing_stop else
+        policy = (policy_class(opening, predictions, max_entries, execution_duration=duration,
+                               indicator_closes=indicator_closes,
+                               max_entry_risk_points=max_entry_risk_points, **policy_options) if trailing_stop else
                   DecisionPolicy(opening, predictions, max_entries, combined=combined, full_session=full_session))
         if full_session and policy.liquidation_time not in bars.index:
             raise ValueError(f"Falta la vela de liquidación de las 15:55 NY para {day}")
         proposals, fills, marks, cash = mes_fvab.simulate_session(
             bars, opening, identity, assumptions, cash, initial, counts, policy=policy,
-            bar_duration=prepared.execution_duration, allow_reentry=max_entries != 1,
+            bar_duration=duration, allow_reentry=max_entries != 1,
             entry_cutoff=policy.entry_cutoff, liquidation_time=policy.liquidation_time,
         )
         seen = {row["signal_utc"] for row in proposals}

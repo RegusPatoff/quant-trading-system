@@ -73,7 +73,9 @@ def main():
     for command in (importer, execute):
         command.add_argument("--dataset", default=os.environ.get("MES_PARQUET_DIR"))
         command.add_argument("--period-class", choices=PERIODS)
-    commands.add_parser("list")
+    listing = commands.add_parser("list")
+    listing.add_argument("--include-archived", action="store_true")
+    commands.add_parser("archive-all", help="Archiva las fichas y ejecuciones actuales")
     backup = commands.add_parser("backup")
     backup.add_argument("destination", type=Path)
     args = parser.parse_args()
@@ -86,8 +88,11 @@ def main():
             print(catalog.import_run(args.experiment_id, args.directory, dataset=args.dataset,
                                      period_class=args.period_class))
         elif args.command == "list":
-            for item in catalog.experiments():
+            for item in catalog.experiments(include_archived=args.include_archived):
                 print(item["id"], item["name"], f"({item['run_count']} runs)")
+        elif args.command == "archive-all":
+            experiments, runs = catalog.archive_all()
+            print(f"Archivados: {experiments} experimentos y {runs} ejecuciones")
         elif args.command == "backup":
             catalog.backup(args.destination)
         else:

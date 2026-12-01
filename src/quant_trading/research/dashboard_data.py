@@ -41,9 +41,17 @@ def read_run_events(run):
 
 def read_macd_indicator(run):
     folder = run["artifact_dir"]
+    identifier = run["id"]
+    reference = run.get("config", {}).get("indicator_source")
+    if reference:
+        root = folder.resolve().parents[3]
+        folder = (root / reference["directory"]).resolve()
+        identifier = reference["run_id"]
+        if not folder.is_relative_to(root) or file_hash(folder / "run_manifest.json") != reference["manifest_sha256"]:
+            raise ValueError("La referencia al gráfico archivado difiere del manifiesto")
     manifest = json.loads((folder / "run_manifest.json").read_bytes())
     path = folder / "indicator.csv"
-    if manifest["run_id"] != run["id"] or file_hash(path) != manifest["sha256"]["indicator.csv"]:
+    if manifest["run_id"] != identifier or file_hash(path) != manifest["sha256"]["indicator.csv"]:
         raise ValueError("El archivo MACD difiere del manifiesto")
     indicator = pd.read_csv(path)
     for col in ("available_utc", "bar_open_utc"):

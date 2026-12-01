@@ -89,23 +89,33 @@ def test_indicator_panels_show_features_crosses_and_exact_candle_times(archived,
     figure.to_json()  # Includes the secondary axis, shapes and hover templates.
 
 
-@pytest.mark.parametrize("with_context", [False, True])
-def test_streamlit_full_session_keeps_warmup_and_switches_indicator_alignment(archived, with_context):
+@pytest.mark.parametrize("with_context,with_delta,stale_engine", [
+    (False, False, False), (True, False, False), (False, True, False), (False, True, True),
+])
+def test_streamlit_full_session_keeps_warmup_and_switches_indicator_alignment(
+    archived, with_context, with_delta, stale_engine,
+):
     from streamlit.testing.v1 import AppTest
 
     payload = archived.reset_index(drop=True).to_json(orient="split", date_format="iso", double_precision=15)
     source = '''
 from io import StringIO
 from runpy import run_path
+from types import SimpleNamespace
 import pandas as pd
 import streamlit as st
 dashboard = run_path(DASHBOARD_PATH)
 namespace = dashboard["ml_candle_view"].__globals__
+if STALE_ENGINE:
+    namespace["mes_ml_feature_engine"] = SimpleNamespace()
 data = pd.read_json(StringIO(ARCHIVED_JSON), orient="split")
 for name in ("available_utc", "bar_open_utc"):
     data[name] = pd.to_datetime(data[name], utc=True)
 data["session"] = data.available_utc.dt.tz_convert("America/New_York").dt.strftime("%Y-%m-%d")
 data = data.assign(score_long=.60, score_short=.25, score_flat=.15, pred_long=1, pred_short=0, decision="LONG", target=0)
+if WITH_DELTA:
+    data["volume_delta"] = -789.
+    data.loc[data.session.eq("2024-01-03").idxmax() + 1, "volume_delta"] = float("nan")
 data = namespace["ml_indicator_values"](data)
 namespace["read_macd_indicator"] = lambda run: data.copy()
 namespace["read_trades"] = lambda run: pd.DataFrame({"entry_utc": pd.Series(dtype="datetime64[ns, UTC]")})
@@ -118,18 +128,31 @@ def capture(figure, height, **kwargs):
     st.session_state["first_rsi"] = float(traces["RSI14 Wilder"].y[0])
     st.session_state["height"] = height
     st.session_state["price_hover"] = next(trace.text[0] for trace in figure.data if trace.text is not None)
+    st.session_state["delta_bars"] = list(traces["Delta estimado"].y[:2])
 namespace["show_candle_chart"] = capture
 dashboard["ml_candle_view"]({"id": "preview", "config": {"start_ny": "2024-01-03", "end_ny_exclusive": "2024-01-05",
     "rules": {"feature_columns": FEATURE_COLUMNS, "execution_minutes": 5, "confidence_threshold": .55}}})
-'''.replace("DASHBOARD_PATH", repr(str(DASHBOARD))).replace("ARCHIVED_JSON", repr(payload)).replace(
-    "FEATURE_COLUMNS", repr([*ml.FEATURE_COLUMNS, "macd_atr", "rsi14"] if with_context else ml.FEATURE_COLUMNS))
+'''
+    features = [*ml.FEATURE_COLUMNS]
+    if with_context:
+        features.extend(("macd_atr", "rsi14"))
+    if with_delta:
+        features.append("volume_delta")
+    source = (source.replace("DASHBOARD_PATH", repr(str(DASHBOARD))).replace("ARCHIVED_JSON", repr(payload))
+              .replace("WITH_DELTA", repr(with_delta)).replace("STALE_ENGINE", repr(stale_engine))
+              .replace("FEATURE_COLUMNS", repr(features)))
     app = AppTest.from_string(source).run(timeout=30)
     assert not app.exception and not app.warning
     assert app.session_state["height"] == 1250
     assert pd.Timestamp(app.session_state["first_ema_time"]) == pd.Timestamp("2024-01-03 09:30")
     assert np.isfinite(app.session_state["first_rsi"])
-    for name in ([*ml.FEATURE_COLUMNS, "macd_atr", "rsi14"] if with_context else ml.FEATURE_COLUMNS):
+    for name in (name for name in features if name != "volume_delta"):
         assert f"{name}:" in app.session_state["price_hover"]
+    first_delta = -789 if with_delta else 100
+    assert f"Delta estimado: {first_delta:+d} contratos" in app.session_state["price_hover"]
+    assert app.session_state["delta_bars"] == [first_delta, 100]
+    assert app.dataframe[0].value.volume_delta.iloc[:2].tolist() == [first_delta, 100]
+    assert app.expander[0].proto.expanded == with_delta
     original_rsi = app.session_state["first_rsi"]
     app.radio(key="ml_indicator_alignment_preview").set_value("Cierre (confirmación)").run()
     assert not app.exception and not app.warning
