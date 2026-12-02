@@ -73,7 +73,12 @@ def inspect_snapshot(dataset, output):
 
 def prepare_phase(phase, timeframe, dataset, quality, snapshot, *, execution_audit=False, feature_group=None):
     start, end = PARTITIONS[phase]
-    if end > HOLDOUT or timeframe not in (1, 5):
+    return prepare_interval(start, end, timeframe, dataset, quality, snapshot,
+                            execution_audit=execution_audit, feature_group=feature_group)
+
+
+def prepare_interval(start, end, timeframe, dataset, quality, snapshot, *, execution_audit=False, feature_group=None):
+    if not start < end <= HOLDOUT or timeframe not in (1, 5):
         raise ValueError("Temporalidad inválida o acceso a 2026 reservado")
     start_date, end_date = (pd.Timestamp(day).date() for day in (start, end))
     left, right = (pd.Timestamp(day, tz=mes_orb.NY).tz_convert("UTC") for day in (start, end))
@@ -81,20 +86,20 @@ def prepare_phase(phase, timeframe, dataset, quality, snapshot, *, execution_aud
     query = snapshot["query"]
     available = pd.Timestamp(query["start"], unit="ns", tz="UTC")
     if left < available or right.value > query["end"]:
-        raise ValueError(f"El snapshot no cubre la partición {phase}")
+        raise ValueError(f"El snapshot no cubre el intervalo {start} / {end}")
     warmup_days = engine.WARMUP_DAYS if feature_group else shared.WARMUP_DAYS
     warmup = max(start_date - timedelta(days=warmup_days), available.tz_convert(mes_orb.NY).date())
     first = max(pd.Timestamp(warmup, tz=mes_orb.NY).tz_convert("UTC"), available)
     raw = databento_mes.load_mes_bars(first, right, directory=dataset)
     if raw.empty or not raw.bar_start_utc.lt(right).all():
-        raise ValueError(f"Lectura vacía o fuera del intervalo {phase}")
+        raise ValueError(f"Lectura vacía o fuera del intervalo {start} / {end}")
     content_hash = hashlib.sha256(pd.util.hash_pandas_object(raw, index=False).to_numpy().tobytes()).hexdigest()
     prepared = macd.prepare(raw, warmup, start_date, end_date, timeframe,
                             {row["date"] for row in quality.get("provider_non_available_dates", [])},
                             execution_minutes=1 if execution_audit else timeframe,
                             require_indicator_liquidation=execution_audit)
     if not prepared.windows:
-        raise ValueError(f"No hay sesiones elegibles en {phase}")
+        raise ValueError(f"No hay sesiones elegibles en {start} / {end}")
     metadata = snapshot | {"selected_bars_sha256": content_hash, "rows": len(raw), "warmup_first_utc": str(first),
                            "cutoff_read_utc": str(right), "start_ny": start, "end_ny_exclusive": end}
     return prepared, metadata
@@ -364,7 +369,7 @@ def finance(trades, equity, signals, start, end, eligible):
         name: {"trades": len(group), "net_usd": float(group.net_usd.sum())}
         for name, group in trades.groupby(month)
     }
-    gains = trades.loc[trades.net_usd.gt(0), "net_usd"].nlargest(10)
+    gains = trades.loc[trades.net_usd.gt(0), "net_usd"].astype(float).nlargest(10)
     metrics.update(monthly=monthly, top_winners_usd={str(n): float(gains.head(n).sum()) for n in (5, 10)},
                    pnl_distribution_usd={key: float(trades.net_usd.quantile(q)) if len(trades) else None
                                          for key, q in (("p05", .05), ("median", .50), ("p95", .95))},

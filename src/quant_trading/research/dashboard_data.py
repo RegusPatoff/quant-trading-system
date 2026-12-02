@@ -59,6 +59,30 @@ def read_macd_indicator(run):
     return indicator
 
 
+def read_ml_training_predictions(run):
+    """Read the training observations linked to a completed validation run."""
+    config = run["config"]
+    model_id = config["model_id"]
+    if len(model_id) != 64 or any(c not in "0123456789abcdef" for c in model_id):
+        raise ValueError("Identificador de entrenamiento no válido")
+    directory = Path(run["artifact_dir"]).resolve().parents[2] / "models" / model_id
+    manifest_path = directory / "manifest.json"
+    if file_hash(manifest_path) != config["training_manifest_sha256"]:
+        raise ValueError("El entrenamiento difiere del manifiesto registrado")
+    manifest = json.loads(manifest_path.read_bytes())
+    if manifest.get("type") != "training" or manifest.get("id") != model_id:
+        raise ValueError("El archivo no corresponde al entrenamiento")
+    for name in ("predictions.parquet", "training.json"):
+        if file_hash(directory / name) != manifest["sha256"].get(name):
+            raise ValueError(f"{name} difiere del entrenamiento archivado")
+    info = json.loads((directory / "training.json").read_bytes())
+    data = pd.read_parquet(directory / "predictions.parquet").reset_index()
+    if (info["model_id"] != model_id or not data.period.eq("training").all()
+            or not data.model_id.eq(model_id).all()):
+        raise ValueError("Las observaciones no corresponden al modelo de entrenamiento")
+    return data, info["training"]
+
+
 def read_ml_label_events(run, left, right):
     """Read hypothetical label outcomes from the prediction bundle linked to a run."""
     config = run["config"]
@@ -66,20 +90,23 @@ def read_ml_label_events(run, left, right):
     if any(len(value) != 64 or any(c not in "0123456789abcdef" for c in value) for value in identifiers):
         raise ValueError("Falta una referencia válida al archivo de etiquetas ML")
     root = Path(run["artifact_dir"]).resolve().parents[2]
-    directory = root / "predictions" / identifiers[0] / identifiers[1]
+    training = run.get("label_phase") == "training"
+    directory = root / "models" / identifiers[0] if training else root / "predictions" / identifiers[0] / identifiers[1]
     manifest_path = directory / "manifest.json"
-    if file_hash(manifest_path) != config.get("prediction_manifest_sha256"):
+    if file_hash(manifest_path) != config.get("training_manifest_sha256" if training else "prediction_manifest_sha256"):
         raise ValueError("El manifiesto de etiquetas ML difiere del registrado por la ejecución")
     manifest = json.loads(manifest_path.read_bytes())
-    if manifest.get("id") != identifiers[1] or manifest.get("type") != "prediction":
+    if (manifest.get("id") != identifiers[0 if training else 1]
+            or manifest.get("type") != ("training" if training else "prediction")):
         raise ValueError("El archivo de etiquetas ML no corresponde a las predicciones")
-    for name in ("label_events.parquet", "prediction_config.json"):
+    config_name = "training.json" if training else "prediction_config.json"
+    for name in ("label_events.parquet", config_name):
         if file_hash(directory / name) != manifest["sha256"].get(name):
             raise ValueError(f"{name} difiere del manifiesto de etiquetas ML")
-    prediction = json.loads((directory / "prediction_config.json").read_bytes())
-    phase = config["period"].removeprefix("ml_")
-    if (prediction.get("model_id") != identifiers[0] or prediction.get("phase") != phase
-            or prediction.get("dataset") != config["dataset"]):
+    prediction = json.loads((directory / config_name).read_bytes())
+    phase = "training" if training else config["period"].removeprefix("ml_")
+    if (prediction.get("model_id") != identifiers[0] or (not training and (
+            prediction.get("phase") != phase or prediction.get("dataset") != config["dataset"]))):
         raise ValueError("Las etiquetas ML no corresponden al modelo, periodo y dataset de la ejecución")
     events = pd.read_parquet(directory / "label_events.parquet", filters=[
         ("available_utc", ">=", pd.Timestamp(left).to_pydatetime()),

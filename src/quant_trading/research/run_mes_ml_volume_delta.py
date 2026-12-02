@@ -160,7 +160,7 @@ def volume_controls(runs, metadata, sessions, ticks):
 
 
 def run_phase(catalog, output, experiment, dataset, market, metadata, phase, model, prediction, context, references, *,
-              name, rules):
+              name, rules, require_controls=True, validation_protocol=None):
     reports = {"training": runner.load_json(model / "classification.json"),
                phase: runner.load_json(prediction / "classification.json")}
     archived = pd.read_parquet(prediction / "predictions.parquet")
@@ -169,7 +169,7 @@ def run_phase(catalog, output, experiment, dataset, market, metadata, phase, mod
     start, end = (pd.Timestamp(metadata[key]).date() for key in ("start_ny", "end_ny_exclusive"))
     quality = {"sessions": market.sessions, "eligible_sessions": len(market.windows)}
     risk_limit = rules["risk_points"][1]
-    paired_limits = name != NAME
+    paired_limits = name != NAME and require_controls
     for ticks in TICKS:
         assumptions = mes_orb.Assumptions(.75, ticks, contracts=2)
         costs = {"commission_per_side": .75, "exchange_fee_per_side": 0., "slippage_ticks": ticks,
@@ -189,6 +189,11 @@ def run_phase(catalog, output, experiment, dataset, market, metadata, phase, mod
                   "training_manifest_sha256": file_hash(model / "manifest.json"),
                   "prediction_manifest_sha256": file_hash(prediction / "manifest.json"),
                   "classification_periods": sorted(reports), "context": context}
+        if validation_protocol is not None:
+            config["validation_protocol"] = validation_protocol
+            config["classification_ranges"] = {"training": validation_protocol["training"],
+                                                phase: [metadata["start_ny"], metadata["end_ny_exclusive"]]}
+            config["comparison_status"] = "frozen_model_same_year" if primary else "no_archived_baseline"
         if primary:
             config["control_run_id"] = primary["id"]
         path = output / "runs" / "ML-EXTREMA-VOLUME-DELTA" / runner.digest(config)
@@ -210,7 +215,7 @@ def run_phase(catalog, output, experiment, dataset, market, metadata, phase, mod
             }
             metrics["entry_decisions"] = {name: int(count) for name, count in signals.status.value_counts().items()}
             paired = None
-            if paired_limits:
+            if paired_limits or (validation_protocol is not None and primary is not None):
                 paired, metrics["paired_comparison"] = fvab_diagnostics.compare(
                     primary, trades, market.sessions, equity, name, allow_multiple_trades=True,
                     allow_multiple_control_trades=True,
@@ -230,7 +235,7 @@ def run_phase(catalog, output, experiment, dataset, market, metadata, phase, mod
         if paired_limits:
             print(f"  Delta frente a 12 puntos: {row['net_profit_usd'] - primary['metrics']['net_profit_usd']:+.2f} USD",
                   flush=True)
-        if name == ATR1_H5_NAME:
+        if name == ATR1_H5_NAME and best is not None:
             print(f"  Mejor control VOLUME: {best['metrics']['net_profit_usd']:+.2f} USD ({best['id'][:10]})"
                   f" · {len(controls)} controles comparables", flush=True)
         comparisons = [{"phase": phase, "ticks": ticks, "run_id": path.name, "control_id": control["id"],

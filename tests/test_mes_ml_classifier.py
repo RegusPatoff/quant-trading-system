@@ -592,6 +592,17 @@ def test_reserved_period_rejected_before_loading_bars(monkeypatch):
         runner.prepare_phase("diagnostic", 5, None, None, None)
 
 
+def test_financial_summary_supports_no_directional_trades():
+    runner = training_deps()
+    prepared, scored, _ = replay_data(5)
+    scored = scored.assign(pred_long=0, pred_short=0)
+    signals, trades, equity = ml.replay(prepared, scored, date.fromisoformat(DAY), mes_orb.Assumptions(.75))
+    assert trades.empty
+    metrics = runner.finance(trades, equity, signals, date.fromisoformat(DAY), date(2024, 1, 3), 1)
+    assert metrics["trades"] == metrics["net_profit_usd"] == metrics["accepted_entries"] == 0
+    assert metrics["top_winners_usd"] == {"5": 0., "10": 0.}
+
+
 def test_label_and_prediction_markers_have_independent_visibility_and_timestamps():
     subplots = pytest.importorskip("plotly.subplots")
     pytest.importorskip("streamlit")

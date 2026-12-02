@@ -477,7 +477,12 @@ def net_pnl_labels(prepared, matrix, *, full_session=False, trailing_stop=False,
                 event = {"available_utc": stamp, "direction": side, "status": signals[0]["status"]}
                 if trades:
                     trade, = trades
-                    if label_horizon_bars is not None and trade["reason"] == "critical_gap":
+                    incomplete = False
+                    if label_horizon_bars is not None:
+                        required = pd.date_range(trade["entry_utc"], trade["exit_utc"], freq=duration, inclusive="left")
+                        incomplete = (trade["reason"] == "critical_gap" or not required.isin(bars.index).all()
+                                      or trade["exit_utc"] > trade["entry_utc"] + label_horizon_bars * duration)
+                    if incomplete:
                         event["status"] = "incomplete_label_window"
                     else:
                         targets.at[stamp, f"target_{direction}"] = int(trade["net_usd"] > 0)

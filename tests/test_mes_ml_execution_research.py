@@ -262,3 +262,15 @@ def test_last_label_entry_liquidates_at_1555_when_horizon_coincides():
     )
     assert events.exit_utc.eq(opening + macd.FULL_SESSION_LIQUIDATION).all()
     assert events.reason.eq("session_close").all()
+
+
+def test_stop_on_reopening_does_not_hide_incomplete_five_bar_label_window():
+    prepared, scores, day, stamp, duration = market_input()
+    opening, bars, identity = prepared.windows[day]
+    prepared.windows[day] = opening, bars.drop(index=stamp + duration), identity
+    prepared.windows[day][1].loc[stamp + 2 * duration, ["open", "high", "low", "close"]] = 90.
+    _, events = ml.net_pnl_labels(prepared, scores, full_session=True, trailing_stop=True,
+                                   take_profit=False, label_horizon_bars=5)
+    long = events.loc[events.direction.eq(1)].iloc[0]
+    assert long.status == "incomplete_label_window"
+    assert pd.isna(long.net_usd) and pd.isna(long.exit_utc)

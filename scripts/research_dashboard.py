@@ -16,7 +16,7 @@ from quant_trading.research import mes_local_extrema, mes_ml_feature_engine
 from quant_trading.research.catalog import Catalog, DECISIONS
 from quant_trading.research.dashboard_data import (
     NY, candle_session, candle_window, comparison_differences, integrity_messages, missing_candles, ml_indicator_values,
-    read_macd_indicator, read_ml_label_events, read_run_events, read_table, regular_session_bounds, trade_statistics,
+    read_macd_indicator, read_ml_label_events, read_ml_training_predictions, read_run_events, read_table, regular_session_bounds, trade_statistics,
     validate_candle_identity,
 )
 from quant_trading.research.fvab_audit import DEFAULT_ROOT, aggregate
@@ -160,6 +160,8 @@ def run_label(run):
             period += " · filtros LONG/SHORT"
         if config.get("feature_control_id"):
             period += f" · {len(rules['feature_columns'])} variables"
+    if protocol := config.get("validation_protocol"):
+        period += f" · {protocol['fold']}"
     return f"{run['name']} · {period} · {run['id'][:10]}"
 
 
@@ -505,6 +507,8 @@ def ml_summary(run):
     reports = metrics["classification"]
     names = {"training": "Entrenamiento · 2019–2022", "validation": "Validación temporal · 2023",
              "diagnostic": "Diagnóstico exploratorio · 2024–2025", "retrospective_2026": "Retrospectivo · 2026"}
+    for phase, dates in run["config"].get("classification_ranges", {}).items():
+        names[phase] = f"{'Entrenamiento' if phase == 'training' else 'Validación'} · {dates[0]} → {dates[1]} (fin exclusivo)"
     phases = list(reports)
     initial = phases.index("validation") if rules.get("feature_study") == "MES-ML-FEATURE-STUDY-001" else 0
     selection = st.selectbox("Partición de clasificación", phases, index=initial,
@@ -601,6 +605,8 @@ def ml_summary(run):
         control, variant = "VOLUME-DELTA · límite de 12 puntos", "VOLUME-DELTA · límite de 15 puntos"
     if experiment == ML_VOLUME_DELTA_ATR1_H5:
         control, variant = "VOLUME-DELTA · límite de 12 puntos", "VOLUME-DELTA · 1 ATR y etiquetas de cinco velas"
+        if protocol := run["config"].get("validation_protocol"):
+            control, variant = "Modelo fijo 2019–2022 · mismo año", f"ATR1-H5 · {protocol['fold']}"
     if rules.get("feature_study") == "MES-ML-FEATURE-STUDY-001":
         control = "ALL archivado" if rules.get("feature_group") == "ABLATION" else "PROFILE-DISTANCES archivada"
     if rules.get("position_model") == "independent stops and targets per entry":
@@ -1239,6 +1245,7 @@ def rejection_reason(status, direction):
         "value_area_filter": "La vela no tocó el límite del área de valor",
         "value_profile_unavailable": "Perfil de volumen no disponible",
         "position_open": "Ya había una posición abierta",
+        "training_no_execution": "Predicción de entrenamiento; sin ejecución operativa",
         "session_limit": "Límite de operaciones de la sesión alcanzado",
         "entry_risk": "Riesgo inicial fuera del rango permitido",
         "atr_warmup": "ATR aún no disponible",
@@ -1553,6 +1560,20 @@ def local_extrema_session_label_audit(candles, day):
 def ml_candle_view(run):
     st.header("Velas y decisiones LightGBM")
     rules, config = run["config"]["rules"], run["config"]
+    training_view = False
+    training_candles = None
+    if config.get("validation_protocol"):
+        source = st.radio("Datos del modelo", ("Validación", "Entrenamiento"), horizontal=True,
+                          key=f"ml_data_source_{run['id']}")
+        training_view = source == "Entrenamiento"
+        if training_view:
+            training_candles, training = read_ml_training_predictions(run)
+            config = config | {"start_ny": training["start_ny"], "end_ny_exclusive": training["end_ny_exclusive"]}
+            run = run | {"label_phase": "training"}
+            st.caption("Entrenamiento: etiquetas y predicciones dentro de muestra. No son resultados fuera de muestra. "
+                       "Se muestran las variables archivadas; no se reinician indicadores al recortar una sesión.")
+        else:
+            st.caption(f"Validación posterior al entrenamiento · {config['start_ny']} → {config['end_ny_exclusive']} (fin exclusivo).")
     features = list(rules["feature_columns"])
     if "combined_indicator_weights" in rules and "combined_indicator" not in features:
         features.append("combined_indicator")
@@ -1560,23 +1581,27 @@ def ml_candle_view(run):
     if minutes != rules["execution_minutes"]:
         st.caption(f"Velas de señal y trailing de {minutes} minutos. Fills, stops y objetivos con barras de "
                    f"{rules['execution_minutes']} minuto.")
-    archived_candles = read_macd_indicator(run)
+    archived_candles = training_candles if training_view else read_macd_indicator(run)
     candles = archived_candles
     local_extrema = config.get("experiment") == mes_local_extrema.STRATEGY
     if local_extrema:
         rules = rules | {"label_rules": mes_local_extrema.TRAVEL_RULES | {"method": "local_extrema_travel"}}
     indicators_ready = False
-    try:
-        candles = ml_indicator_values(candles)
-        indicators_ready = True
-    except ValueError as error:
-        st.warning(f"Indicadores no disponibles: {error}. Se conserva el gráfico con los datos archivados.")
+    if not training_view:
+        try:
+            candles = ml_indicator_values(candles)
+            indicators_ready = True
+        except ValueError as error:
+            st.warning(f"Indicadores no disponibles: {error}. Se conserva el gráfico con los datos archivados.")
     candles = candles.loc[candles.session.between(config["start_ny"][:10], config["end_ny_exclusive"][:10], inclusive="left")]
     if candles.empty:
         st.info("La ejecución carece de velas en el periodo.")
         return
     trades = read_trades(run)
-    view = st.radio("Ver", ("Sesión completa", "Operaciones"), horizontal=True, key="ml_candle_mode")
+    if training_view:
+        trades = trades.iloc[:0]
+    view = st.radio("Ver", ("Sesión completa",) if training_view else ("Sesión completa", "Operaciones"),
+                    horizontal=True, key=f"ml_candle_mode_{training_view}" if config.get("validation_protocol") else "ml_candle_mode")
     if view == "Operaciones":
         trades = filtered_trades(trades, "ml_candles")
         if trades.empty:
@@ -1588,7 +1613,8 @@ def ml_candle_view(run):
         trade = trades.iloc[0]
         day = str(trade.entry_utc.tz_convert(NY).date())
     else:
-        day = st.selectbox("Sesión NY", sorted(candles.session.unique()), key="ml_session_date")
+        day = st.selectbox("Sesión NY", sorted(candles.session.unique()),
+                           key=f"ml_session_date_{training_view}" if config.get("validation_protocol") else "ml_session_date")
         trades = trades.loc[trades.entry_utc.dt.tz_convert(NY).dt.strftime("%Y-%m-%d").eq(day)]
     session_candles = candles.loc[candles.session.eq(day)]
     data = session_candles
@@ -1609,6 +1635,8 @@ def ml_candle_view(run):
         + " Se calcula con el volumen y el signo de cierre menos apertura.",
     )}
     signals = read_table(run, "signals.csv", ("signal_utc",))
+    if training_view:
+        signals = pd.DataFrame({"signal_utc": data.available_utc, "status": "training_no_execution"})
     signals = signals.loc[signals.signal_utc.isin(data.available_utc)]
     missing_features = [column for column in features if column not in signals and column in data]
     if missing_features:

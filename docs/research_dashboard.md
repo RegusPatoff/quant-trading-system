@@ -220,6 +220,26 @@ con el mismo módulo. `--dataset` permite asociar la ruta al snapshot. La
 corrida del 7–11 de octubre de 2024 está registrada en el catálogo local bajo
 `MES_ORB_BASELINE`, con el ID original y clasificación de exploración.
 
+## Entrenamiento y validación de ATR1-H5
+
+Para los nuevos runs ATR1-H5 con protocolo cronológico, **Velas → Datos
+del modelo** permite alternar entre **Validación** y **Entrenamiento**.
+Cada opción muestra únicamente las sesiones de su propio periodo. El
+entrenamiento se identifica como dentro de muestra y no muestra fills
+operativos. Los rombos y filtros de **Target LONG/SHORT** permiten ver
+etiquetas iniciales, conservadas y eliminadas, con sus motivos y P&L.
+El tooltip de la vela y la tabla conservan las seis variables y los tres
+scores. La visualización de entrenamiento usa los valores archivados;
+no reconstruye indicadores desde una sesión recortada.
+
+Los archivos se verifican contra el manifiesto del modelo para entrenar
+y contra el de predicción para validar. **Resumen** etiqueta las particiones
+con sus fechas reales, en lugar de suponer siempre 2019–2022 / 2023.
+Desmarca **Solo P&L neto positivo** para inspeccionar también los escenarios
+perdedores y selecciona el año/coste/modelo de la ejecución que quieres ver.
+Estos datos son los de ATR1-H5; la página **Etiquetas** dedicada a
+MES-LOCAL-EXTREMA-001 corresponde a otro experimento.
+
 ## Copia de seguridad y restauración
 
 Detén nuevas importaciones mientras copias el conjunto de archivos. Crea un

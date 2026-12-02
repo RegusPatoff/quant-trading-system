@@ -747,3 +747,125 @@ El backtest conserva la misma protección y prescinde del cierre a cinco velas. 
 ```powershell
 conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_ml_volume_delta --atr1-h5 --dataset $env:MES_PARQUET_DIR
 ```
+
+#### ATR1-H5 · comprobación de ventanas de entrenamiento
+
+`run_mes_atr1_h5_walkforward` ejecuta la misma estrategia ATR1-H5 sin
+depender de los nueve controles históricos de otro ordenador y sin abrir
+2026. Reutiliza el etiquetador, LightGBM y el replay ya existentes.
+No modifica reglas, variables, balanceo, umbral 0,65, dos contratos,
+horarios, comisiones ni escenarios de slippage.
+
+El protocolo se fija antes de calcular resultados:
+
+| Modelo | Entrenamiento (fin exclusivo) | Validación anual |
+| --- | --- | --- |
+| `fixed_2019_2022` | 2019-05-06 → 2023-01-01 | 2023, 2024 y 2025 por separado |
+| `expanding_to_2023` | 2019-05-06 → 2024-01-01 | 2024 |
+| `rolling_2020_2023` | 2020-01-01 → 2024-01-01 | 2024 |
+| `expanding_to_2024` | 2019-05-06 → 2025-01-01 | 2025 |
+| `rolling_2021_2024` | 2021-01-01 → 2025-01-01 | 2025 |
+
+Son cinco modelos, siete pares entrenamiento–validación y 21 replays
+(0, 1 y 2 ticks por lado). No se selecciona una ventana o umbral ganador.
+Para cada año, las etiquetas se calculan una sola vez, con calentamiento
+de 60 días naturales, y se verifican antes de reutilizarlas entre modelos.
+Los eventos de cada etiqueta terminan en su misma sesión: no cruzan los
+cortes temporales. Las variables de volumen pueden conservar `NaN`
+cuando falta el historial requerido; se contabilizan y no se rellenan con
+cero. Los infinitos se rechazan. El protocolo registra clases, sesiones,
+valores ausentes y distancia KS de las distribuciones (sin interpretar
+su p-valor como significación con velas dependientes).
+
+```text
+conda run --no-capture-output -n quant-trading python -s -B -m quant_trading.research.run_mes_atr1_h5_walkforward --dataset data/mes/parquet/GLBX-20261118-KMQ4R7MY9M-v2
+```
+
+Los artefactos anuales, modelos e informe con `results.csv` y
+`distribution_audit.json` quedan bajo `artifacts/mes_ml_classifier_001`.
+Se registran los 21 escenarios en el catálogo, con el modelo, su periodo
+de entrenamiento y el año de validación explícitos. Las variantes
+reentrenadas se emparejan con el modelo fijo sobre el mismo año y coste.
+Una comparación sin esos controles se identifica como tal; no se inventan
+referencias. Las ejecuciones son investigación local y no validación LEAN.
+
+Este contraste permite medir sensibilidad a las particiones, pero no
+descarta por sí solo todos los defectos posibles del dataset o de las
+etiquetas. Los periodos anteriores a 2026 ya se han inspeccionado y los
+resultados siguen siendo exploratorios.
+
+#### Resultados del contraste ATR1-H5 · 2026-12-01
+
+Se han completado cinco entrenamientos, siete validaciones anuales y 21
+replays con el protocolo anterior. Los 21 escenarios figuran en el catálogo.
+No se han leído barras de 2026 en este estudio, modificado el umbral 0,65
+ni cambiado las reglas de ejecución. Las etiquetas usan siempre dos ticks;
+los escenarios de ejecución varían entre cero, uno y dos ticks por lado.
+
+Resultados a **dos ticks por lado**, dos MES y 0,75 USD por contrato/lado:
+
+| Entrenamiento | Validación | Operaciones | Neto USD | Drawdown USD |
+| --- | --- | ---: | ---: | ---: |
+| 2019–2022 | 2023 | 4 | +308,00 | 200,00 |
+| 2019–2022 | 2024 | 4 | −42,00 | 282,00 |
+| 2019–2023 | 2024 | 4 | +468,00 | 117,00 |
+| 2020–2023 | 2024 | 0 | 0,00 | 0,00 |
+| 2019–2022 | 2025 | 17 | −1.328,50 | 1.805,00 |
+| 2019–2024 | 2025 | 5 | −300,00 | 498,50 |
+| 2021–2024 | 2025 | 7 | −478,50 | 917,50 |
+
+El entrenamiento de 2019 comienza el 6 de mayo. El caso sin operaciones
+no aporta evidencia de rentabilidad ni un profit factor definido.
+Todas las variantes de 2025 pierden también a cero y un tick.
+Al modificar el fill, el trailing puede cambiar el recorrido de una
+operación: los escenarios de costes se reproducen por separado y su P&L
+no tiene que variar de forma monótona. No se aplica una segunda resta
+del slippage informativo a los resultados calculados con fills.
+
+Durante la auditoría se detectó que un stop en la reapertura podía ocultar
+el motivo de hueco y permitir etiquetas con una ventana incompleta.
+La corrección comprueba las barras entre entrada y salida y el máximo de
+cinco velas, manteniendo la prioridad del stop en el replay. Seis targets
+FLAT pasan a no evaluables: cuatro de 2019 y dos de 2020. Las 125.454 filas
+de variables de 2019–2025 permanecen idénticas. Se repitió el estudio con
+las etiquetas corregidas. Las 30 ejecuciones preliminares se han archivado
+con un motivo y backup previo; se conservan sus modelos y artefactos.
+También se corrigió el resumen financiero para admitir cero operaciones.
+
+La AUC por dirección fuera de muestra está entre 0,56 y 0,58, frente a
+0,67–0,72 en entrenamiento. El percentil 99 del score ganador direccional
+queda entre 0,52 y 0,58 según el par; casi ninguna señal supera 0,65.
+La ventana 2020–2023 alcanza como máximo 0,6485 en 2024 y no opera.
+El entrenamiento fijo contiene 59.225 filas con etiqueta: 28.495 FLAT,
+15.923 LONG y 14.807 SHORT. La escasez de entradas no se explica por una
+ausencia de targets direccionales.
+
+En filas con etiqueta evaluable, el volumen relativo falta en el
+32,3–38,8 % de los entrenamientos y el 31,3–34,6 % de las validaciones.
+La presión de volumen falta aproximadamente en el 22 % de ambos grupos.
+Las otras cuatro variables no contienen ausentes. Se conserva el manejo
+nativo de `NaN`; estas ausencias requieren revisar su relación con el
+calentamiento, los contratos y los horarios, sin asumir que toda ausencia
+es un defecto del proveedor. El contraste no permite descartar todos los
+problemas de datos ni atribuir causalmente el resultado a una partición.
+El tamaño operativo es insuficiente y el resultado es sensible a ventanas
+y pequeñas correcciones de etiquetas. Además, el objetivo de etiquetado
+es a cinco velas y el replay no tiene esa salida temporal: sus métricas
+predictivas y financieras evalúan objetivos relacionados, pero distintos.
+
+Informe local vigente:
+`artifacts/mes_ml_classifier_001/atr1_h5_walkforward/reports/940d156faa19bcfdd8d1beb7503c5d1acbe7d781212eae9cbe7a64278349c02f/`.
+Incluye `results.csv` (21 escenarios), `verified_2tick_results.csv`,
+`distribution_audit.json`, `distribution_summary.json`, `verification.json`,
+`label_fix_audit.json` y `dashboard_verification.json`. Los modelos y
+predicciones vinculados quedan en los directorios habituales, excluidos de Git.
+
+Comprobaciones ejecutadas: 135 pruebas de pytest aprobadas sobre etiquetado,
+ejecución de investigación, particiones, métricas, catálogo y dashboard;
+auditoría de los siete años y 21 escenarios con manifiestos, P&L, costes,
+orden temporal y reproducción exacta de scores; `git diff --check`.
+Streamlit AppTest cargó los artefactos reales del run `9a31b28ab2`,
+alternando entrenamiento (2019-05-06) y validación (2023-01-03): 17 y 39
+candidatos conservados, respectivamente, con variables y etiquetas
+verificadas. Se comprobó el contenido serializable del gráfico; no se
+realizó inspección manual del navegador ni ejecución del motor LEAN.
